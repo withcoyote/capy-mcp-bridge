@@ -1,7 +1,7 @@
 // The agent's ordinary Capy tools: a pass-through to Capy's REST API for a fixed list of operations.
 //
-// Most tool names, inputs and descriptions come from the pinned contract in contracts/contract.json.
-// Only the allowed pinned operations and the current operations below are advertised or performed.
+// The pinned contract supplies routes and permissions. Only the operations reviewed below
+// are advertised or performed, with tighter inputs and results where needed.
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
 import contract from '../contracts/contract.json' with { type: 'json' };
 import { projectOperationOffered, restrictedIdentity } from './capy-access.mjs';
@@ -138,35 +138,39 @@ const runSummary = ({ id, automationId, status, startedAt, completedAt, createdA
   ({ id, automationId, status, startedAt: time(startedAt), completedAt: time(completedAt), createdAt: time(createdAt) });
 const runsPage = (data, { automationId }) => Array.isArray(data.items) && data.items.every(run => isRun(run, automationId)) ? { items: data.items.map(runSummary) } : null;
 const cancelReceipt = (data, { automationId, runId }) => isRun(data, automationId) && data.id === runId ? runSummary(data) : null;
+// Keep catalog order, narrower inputs and result filters here. Take only route metadata
+// and permissions from the contract so new upstream fields cannot broaden these tools.
 const CURRENT_OPERATIONS = [
-  { operation_id: 'models.list', name: 'capy_models_list', method: 'GET', path: '/api/v1/models', category: 'read',
-    description: 'List the IDs and names of models available to this Capy connection, and the ID of its default model', parameters: [], selectResult: modelCatalog },
-  { operation_id: 'reviews.pull', name: 'capy_review_pull', method: 'GET', path: '/api/v1/reviews/pulls', category: 'read',
-    description: 'Read existing Capy review rounds and findings for a GitHub pull request, without starting a review',
+  { operation_id: 'models.list', description: 'List the IDs and names of models available to this Capy connection, and the ID of its default model',
+    parameters: [], selectResult: modelCatalog },
+  { operation_id: 'reviews.pull', description: 'Read existing Capy review rounds and findings for a GitHub pull request, without starting a review',
     parameters: [
       { name: 'repo', in: 'query', required: true, schema: REPO },
       { name: 'prNumber', in: 'query', required: true, schema: PR_NUMBER },
     ] },
-  { operation_id: 'automations.get', name: 'capy_automation_get', method: 'GET', path: '/api/v1/automations/{automationId}', category: 'read',
-    description: 'Read an automation’s name, description and enabled or deleted state, plus its dock when available', parameters: [AUTOMATION], selectResult: automationRead },
-  { operation_id: 'automations.listRuns', name: 'capy_automation_runs_list', method: 'GET', path: '/api/v1/automations/{automationId}/runs', category: 'read',
-    description: 'List the IDs, statuses and times of recent runs of a Capy automation', parameters: [AUTOMATION, { name: 'limit', in: 'query', required: false }], selectResult: runsPage },
-  { operation_id: 'automations.update', name: 'capy_automation_update', method: 'PATCH', path: '/api/v1/automations/{automationId}', category: 'write',
-    description: 'Change an automation’s name or description', parameters: [AUTOMATION], selectResult: automationEditReceipt,
+  { operation_id: 'automations.get', description: 'Read an automation’s name, description and enabled or deleted state, plus its dock when available',
+    parameters: [AUTOMATION], selectResult: automationRead },
+  { operation_id: 'automations.listRuns', description: 'List the IDs, statuses and times of recent runs of a Capy automation',
+    parameters: [AUTOMATION, { name: 'limit', in: 'query', required: false }], selectResult: runsPage },
+  { operation_id: 'automations.update', description: 'Change an automation’s name or description', parameters: [AUTOMATION], selectResult: automationEditReceipt,
     body: { properties: { name: { type: 'string', minLength: 1 }, description: { type: 'string' } } } },
-  { operation_id: 'automations.cancelRun', name: 'capy_automation_run_cancel', method: 'POST', path: '/api/v1/automations/{automationId}/runs/{runId}/cancel', category: 'write',
-    description: 'Cancel a specific automation run without changing its automation', parameters: [AUTOMATION, pathId('runId')], selectResult: cancelReceipt },
-  { operation_id: 'captains.addCrew', name: 'capy_captain_crew_add', method: 'POST', path: '/api/v1/captains/{captainId}/crew', category: 'write',
-    description: 'Add or move an existing root thread to a Captain’s crew without confirming an access change', parameters: [CAPTAIN],
+  { operation_id: 'automations.cancelRun', description: 'Cancel a specific automation run without changing its automation',
+    parameters: [AUTOMATION, pathId('runId')], selectResult: cancelReceipt },
+  { operation_id: 'captains.addCrew', description: 'Add or move an existing root thread to a Captain’s crew without confirming an access change', parameters: [CAPTAIN],
     body: { properties: { threadId: ID_INPUT }, required: ['threadId'] } },
-  { operation_id: 'captains.removeCrew', name: 'capy_captain_crew_remove', method: 'DELETE', path: '/api/v1/captains/{captainId}/crew/{threadId}', category: 'write',
-    description: 'Remove a thread from a Captain’s crew', parameters: [CAPTAIN, pathId('threadId')] },
-  { operation_id: 'reviews.updateFindingStatuses', name: 'capy_review_update_finding_statuses', method: 'POST', path: '/api/v1/reviews/findings/status', category: 'write',
-    description: 'Triage existing Capy review findings without starting another review', parameters: [],
+  { operation_id: 'captains.removeCrew', description: 'Remove a thread from a Captain’s crew', parameters: [CAPTAIN, pathId('threadId')] },
+  { operation_id: 'reviews.updateFindingStatuses', description: 'Triage existing Capy review findings without starting another review', parameters: [],
     body: { required: ['repo', 'prNumber', 'updates'], properties: { repo: REPO, prNumber: PR_NUMBER,
       updates: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'object', additionalProperties: false, required: ['findingId', 'status'],
         properties: { findingId: ID_INPUT, status: { type: 'string', enum: ['open', 'resolved', 'irrelevant'] }, reason: { type: 'string', maxLength: 2000 } } } } } } },
-];
+].map(tool => {
+  const rows = contract.operations.filter(op => op.operation_id === tool.operation_id);
+  if (rows.length !== 1) throw new Error('Expected one contract route for ' + tool.operation_id);
+  const [{ name, method, path, category }] = rows;
+  // A mislabeled mutation would bypass the optional-write gate.
+  if (category !== (method === 'GET' ? 'read' : 'write')) throw new Error('Invalid permission for ' + tool.operation_id);
+  return { ...tool, name, method, path, category };
+});
 
 // The five newer writes are switched on per Worker: only those named in CAPY_OPTIONAL_WRITES are listed or
 // callable there, and a Worker without the setting has none. A name that is not one of the five switches all of

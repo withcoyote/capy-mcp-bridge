@@ -8,15 +8,16 @@ Use Node 22.13 or newer and a Git checkout. Follow [INSTALL.md](INSTALL.md) to o
 
 ```sh
 npm ci --ignore-scripts
-npm run contract -- --openapi /private/reviewed.json
-npm run verify
+npm run verify -- --openapi /private/reviewed.json
 ```
 
-`npm run verify` checks the tracked file list and SHA-256 hashes, runs `npm test` and builds the Worker. For changes, review the diff, stage new files and deletions, run `npm run manifest`, inspect and stage `MANIFEST.sha256`, then run `npm run verify` again. The manifest hashes the working files named by Git's index, including tracked dotfiles. It cannot authenticate the publisher.
+`npm run verify` checks the tracked file list and SHA-256 hashes, verifies the local contract, runs `npm test`, builds the Worker and smoke-tests that bundle. Add `--fetch` for an explicit contract download, or `--openapi <file>` to use a retained source. With neither option it uses the existing generated contract. These checks run on your computer or development workspace; no GitHub Actions workflow is required.
+
+For changes, review the diff, stage new files and deletions, run `npm run manifest`, inspect and stage `MANIFEST.sha256`, then run `npm run verify` again. The manifest hashes the working files named by Git's index, including tracked dotfiles. It cannot authenticate the publisher.
 
 Both `npm test` and `npm run test:serial` include the [contract audit](tools/contract-audit/README.md). The latter runs one file at a time. Tests and builds require the verified local contract and never fetch it automatically. To work on the audit alone, run `npm run test:audit` with synthetic fixtures and no contract. This covers only the audit.
 
-From a source archive without Git metadata, check `shasum -a 256 -c MANIFEST.sha256` before installation. After generating the contract run `npm test` and `npm run build`. The two Git-specific provenance tests are skipped in an archive.
+From a source archive without Git metadata, check `shasum -a 256 -c MANIFEST.sha256` before installation. After generating the contract run `npm test`, `npm run build` and `npm run smoke`. The two Git-specific provenance tests are skipped in an archive.
 
 ## What a change needs
 

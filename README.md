@@ -26,16 +26,16 @@ The [agent evaluation workflow](docs/agent-evals.md) compares outcomes against e
 
 ## Quickstart
 
-Node.js 22.13+, a Cloudflare account, a Capy API key and a compatible remote MCP client.
+Build and verify locally with Node.js 22.13+ and the pinned API description. Hosting also requires a Cloudflare account, a Capy API key and a compatible remote MCP client.
 
 ```sh
 npm ci --ignore-scripts
-npm run contract -- --fetch
-npm test
-npm run build
+npm run verify -- --fetch
 ```
 
-Follow [INSTALL.md](INSTALL.md) for Worker, D1, Access approval and client configuration. Stop if the API description differs from the [pinned version](contracts/PROVENANCE.md).
+This checks the source manifest, contract, tests and built Worker on the machine running the command. No GitHub Actions runner is required. Use `npm run verify -- --openapi /private/reviewed.json` for a retained local copy, or `npm run verify` once the contract exists. Stop if the API description differs from the [pinned version](contracts/PROVENANCE.md).
+
+Follow [INSTALL.md](INSTALL.md) for Worker, D1, Access approval and client configuration. Start with its default settings for reading, replying and handing work to a Captain. Enable machine selection or notifications only when that workflow needs them.
 
 ## For agents
 
@@ -47,7 +47,7 @@ Approved clients can read **and write** in every project accessible to the insta
 
 ## Compatibility
 
-ChatGPT is enabled by default. Claude is opt-in. Both clients have been used with earlier private builds. The v0.1.0 public package test covered Claude sign-in without a Capy key. Other clients are untested.
+ChatGPT is enabled by default. A reviewed public build has served live reads through an existing approved ChatGPT connection. Claude is opt-in; the v0.1.0 hosted test covered its sign-in without a Capy key. Current approval flows are tested locally with both clients. Other clients are untested. See the verification record for the exact revisions and limits.
 
 [Capy 0.12 compatibility](docs/COMPATIBILITY.md) · [Verification](docs/VERIFICATION.md) · [Security](SECURITY.md) · [Privacy](PRIVACY-NOTICE-TEMPLATE.md) · [Acceptable use](ACCEPTABLE-USE.md) · [Contributing](CONTRIBUTING.md) · [Recovery](docs/RECOVERY.md)
 
