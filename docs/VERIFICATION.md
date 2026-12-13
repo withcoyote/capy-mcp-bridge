@@ -1,5 +1,39 @@
 # Verification
 
+## Check a release locally
+
+From a Git checkout with Node.js 22.13 or newer and npm, install the locked dependencies once with `npm ci --ignore-scripts`. Repeat the install if the lockfile changes. Choose one command based on the input you have.
+
+| Input | Command |
+| --- | --- |
+| [Retained API description](../INSTALL.md#the-contract-step) outside the checkout | `npm run verify -- --openapi /private/reviewed.json` |
+| Current public API description | `npm run verify -- --fetch` |
+| Previously generated `contracts/contract.json` | `npm run verify` |
+
+The command checks the tracked source manifest, generates the contract if requested, runs the source and contract-audit tests, builds the Worker and tests the compiled module. It exits nonzero at the first failed stage. Only `--fetch` requests the public description. Both generation modes check the source and generated SHA-256 pins. A mismatch stops the run even if an older contract is present. Reuse checks the generated file against its pin. Keep both inputs private and out of Git.
+
+After a build, `npm run smoke` repeats only the compiled check. The smoke test runs `dist/worker.js` in Node with in-memory SQLite, an ephemeral signing key and a mock for Cloudflare Access. It checks anonymous denial, two-step approval and PKCE, ChatGPT JSON and Claude event-stream responses, tool visibility, an idle scheduler tick and client suspension. It prints the bundle size and SHA-256. No credentials, hosted runners or deployment are needed. This test calls the Worker entry points directly. A pass does not establish hosted behavior, live Capy access or notification delivery.
+
+## Local verification and metadata cleanup — December 13, 2026 (UTC)
+
+Starting revision: `1f1d2ee508d0f47e7d13733fcd9b9be930b3175a`. The nine customized native tools now take names, methods, paths and permission categories from the qualified contract. Their narrower schemas, result filters, ordering and optional-write gates remain in the Worker.
+
+| Check | Result |
+| --- | --- |
+| Complete local verification after a locked offline install | Passed on Node 22.13.0 and 24.24.0: 856 source tests, build and compiled smoke on each runtime. |
+| Compiled Worker | Both runtimes produced 1,033,818 bytes, SHA-256 `d9e285e1f2f766063d460ef5ab2ddc42615b5bab854567e2f80e35869344735f`. |
+| Catalog compatibility | 795 synthetic compiled catalog responses matched the starting revision byte for byte across clients, project scopes, ownership, machine selection and optional writes. |
+| Independent route and field review | 144 synthetic dispatch/result comparisons matched; extra contract fields did not widen the customized tools. |
+| Release-command failure checks | Invalid arguments, changed source, missing or mismatched contracts and failed downloads stopped before tests or build. Contract checking also runs when npm lifecycle hooks are disabled. The explicit download path was tested with the retained pinned response, without a live download. |
+
+These checks ran in a development workspace. No GitHub Actions runner or new dependency was added. The optional queue, ownership and continuity workflows remain off by default; their persisted state and compatibility paths were retained.
+
+## Hosted read check — December 13, 2026 (UTC)
+
+Public revision `1f1d2ee508d0f47e7d13733fcd9b9be930b3175a` was deployed to the operator's existing Worker. The downloaded active module matched its reviewed build. Health and OAuth metadata answered, anonymous MCP requests were refused, and the existing approved ChatGPT connection successfully read bridge status and the live Capy model catalog. A subsequent scheduled scan reported success. Bindings, settings and the schedule were preserved; no database migration was needed.
+
+This was an existing connection, not a fresh ChatGPT sign-in. No real provider write or new notification subscription was tested, and the scan result does not prove that a chat woke. Current two-step approval with both clients remains covered by synthetic checks; the earlier hosted Claude sign-in test is recorded below.
+
 ## Independent follow-up review — December 13, 2026 (UTC)
 
 Starting revision: `42ed6e95d8ff7b52630390580b893d8df0c926d3` (the merged simplification audit). Three reviewers exchanged responsibilities and independently checked authorization, approval, transport diagnostics, scheduled delivery and failure recovery. Confirmed fixes were reviewed together before integration.

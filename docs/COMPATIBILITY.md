@@ -32,7 +32,7 @@ Builds pinned to either older description need a matching local copy. `--fetch` 
 
 | Client | Sign-in | Status |
 |---|---|---|
-| ChatGPT custom MCP connectors | built in | Used with earlier private builds of this code. Not yet connected to this package. |
+| ChatGPT custom MCP connectors | built in | Live reads verified through an existing approved connection on public revision `1f1d2ee` on 13 December 2026. A fresh sign-in to that revision remains unverified. |
 | Claude (`claude.ai` custom connectors) | built in, off unless `OAUTH_CLIENTS` names it | Connected to the author's own deployment of an earlier private build on 10 December 2026. With v0.1.0 of this package: sign-in, approval and token issue verified on a test deployment the same day; no Capy read. |
 | Any other remote MCP client | only at addresses listed in `OAUTH_REDIRECT_URIS` | Exercised by the test suite with stand-in clients only. No real client has been tried. |
 

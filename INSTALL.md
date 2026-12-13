@@ -17,17 +17,17 @@ Every Wrangler command below is written as `npx wrangler@4.172.1 ...`.
 
 ```sh
 npm ci --ignore-scripts
-npm run contract -- --fetch        # or: npm run contract -- --openapi /path/to/openapi.json
-npm test
-npm run build                      # writes dist/worker.js
+npm run verify -- --fetch          # or: npm run verify -- --openapi /path/to/openapi.json
 ```
+
+The verification command checks the tracked source manifest, qualifies the contract, runs the tests, builds `dist/worker.js` and checks that bundle with synthetic requests. Run it locally or in a development workspace; it needs no GitHub Actions runner or provider credentials. After the contract exists, `npm run verify` reuses it without downloading anything. See [Verification](docs/VERIFICATION.md) for the scope and runtime requirements.
 
 For repeatable offline rebuilds, retain the verified download in an existing private folder outside the checkout:
 
 ```sh
 npm run contract -- --fetch --save-openapi /private/build-inputs/capy-2026-12-13.json
-# Later, using this same Git revision:
-npm run contract -- --openapi /private/build-inputs/capy-2026-12-13.json
+# Later, verify and build this same Git revision:
+npm run verify -- --openapi /private/build-inputs/capy-2026-12-13.json
 ```
 
 Replace the example path with your own. Back up that file with the Git revision and lockfile. The archive is created only after both fingerprints pass, uses owner-only permissions where supported, and never replaces an existing file. It is not an additional network request. A build from the retained file works without contacting Capy. Do not commit or publish it.
@@ -153,7 +153,9 @@ Publish a privacy notice **first**, and set `PRIVACY_NOTICE_URL` and `OPERATOR_C
 
 Keep the defaults: the D1 database private, secrets only as Worker secrets, `/approve` behind Access, no schedule and no callback host. The Worker has no debug or log endpoint; do not add a public one.
 
-## Connecting ChatGPT (not yet verified on a live account)
+## Connecting ChatGPT
+
+Live reads have been checked through an existing approved connection on a reviewed public build. The current two-step sign-in flow is covered locally; a fresh ChatGPT sign-in still needs hosted verification. See [Verification](docs/VERIFICATION.md).
 
 1. In ChatGPT, add a connector with the address `https://<your worker>/mcp`.
 2. ChatGPT opens the Worker's sign-in page, which shows a pairing code.

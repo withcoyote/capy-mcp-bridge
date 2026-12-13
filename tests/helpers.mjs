@@ -1,12 +1,11 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.mjs';
 import { approveIdentity } from '../src/identities.mjs';
+import { ORIGIN, REDIRECT, challengeFor, continueLogin, exchange, finishSignIn, legacyRequest, readRpc, register, rpcRequest, startSignIn } from './worker-client.mjs';
 
-export const ORIGIN = 'https://bridge.example';
-export const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
+export { ORIGIN, REDIRECT, challengeFor, rpcRequest };
 export const call = (env, path, init = {}) => worker.fetch(new Request(ORIGIN + path, init), env);
-export const challengeFor = verifier => createHash('sha256').update(verifier).digest('base64url');
 
 // Keep the body pending until its reader requests the first chunk.
 export function bodyOnRead(text, onRead) {
@@ -17,31 +16,12 @@ export function bodyOnRead(text, onRead) {
   } }, { highWaterMark: 0 }) };
 }
 
-export async function registerClient(env, redirect = REDIRECT, ...otherRedirects) {
-  return call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [redirect, ...otherRedirects] }) });
-}
-
-// Starts sign-in as the client browser would; tests approve the pairing directly in the database.
-export async function signIn(env, verifier = 'v'.repeat(50), redirect = REDIRECT, state = 'st-1') {
-  const registered = await registerClient(env, redirect);
-  assert.equal(registered.status, 201, redirect);
-  const clientId = (await registered.json()).client_id;
-  const query = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirect, state,
-    code_challenge: challengeFor(verifier), code_challenge_method: 'S256', resource: ORIGIN + '/mcp' });
-  const started = await call(env, '/authorize?' + query);
-  assert.equal(started.status, 200);
-  const cookie = started.headers.get('Set-Cookie').split(';')[0];
-  const html = await started.text();
-  const pairing = /<strong>([A-Z2-9]{4})-([A-Z2-9]{4})<\/strong>/.exec(html).slice(1).join('');
-  const request = /request=([A-Za-z0-9_-]+)/.exec(html)[1];
-  return { clientId, cookie, pairing, request, verifier, html, redirect, headers: started.headers };
-}
-
+const requestFor = env => (path, init) => call(env, path, init);
+export const registerClient = (env, ...args) => register(requestFor(env), ...args);
+export const signIn = (env, ...args) => startSignIn(requestFor(env), ...args);
 export const approve = (env, pairing, identity = 'legacy') => approveIdentity(env, pairing, identity);
-
-export const continueSignIn = (env, s) => call(env, '/authorize/continue?request=' + s.request, { headers: { Cookie: s.cookie } });
-export const exchangeCode = (env, s, code) => call(env, '/token', { method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code',
-  code, code_verifier: s.verifier, client_id: s.clientId, redirect_uri: s.redirect }) });
+export const continueSignIn = (env, s) => continueLogin(requestFor(env), s);
+export const exchangeCode = (env, s, code) => exchange(requestFor(env), s, code);
 
 export async function approvedCode(env, identity = 'legacy') {
   const request = await signIn(env);
@@ -51,35 +31,15 @@ export async function approvedCode(env, identity = 'legacy') {
   return { ...request, code: new URL(response.headers.get('Location')).searchParams.get('code') };
 }
 
-export async function tokens(env, verifier = 'v'.repeat(50), redirect = REDIRECT, state = 'st-1') {
-  const s = await signIn(env, verifier, redirect, state);
+export async function tokens(env, ...args) {
+  const s = await signIn(env, ...args);
   await approve(env, s.pairing);
-  const redirected = await continueSignIn(env, s);
-  const destination = new URL(redirected.headers.get('Location'));
-  assert.equal(destination.origin + destination.pathname, redirect);
-  assert.equal(destination.searchParams.get('state'), state);
-  const code = destination.searchParams.get('code');
-  const response = await exchangeCode(env, s, code);
-  assert.equal(response.status, 200);
-  return { ...s, code, redirected, body: await response.json() };
+  return finishSignIn(requestFor(env), s);
 }
 
 export async function legacyRpc(env, access, method, params = {}, origin) {
-  const response = await call(env, '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json',
-    Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + access, ...(origin === undefined ? {} : { Origin: origin }) },
-  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-  const text = await response.text();
-  const payload = response.headers.get('Content-Type')?.startsWith('text/event-stream')
-    ? text.split('\n').find(line => line.startsWith('data: '))?.slice(6) : text;
-  return { status: response.status, body: JSON.parse(payload) };
-}
-
-const META = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } };
-export function rpcRequest(access, method, params = {}, metadata = {}) {
-  const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': method };
-  if (access) headers.Authorization = 'Bearer ' + access;
-  if (params.name && method === 'tools/call') headers['mcp-name'] = params.name;
-  return { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: { ...META, ...metadata } } }) };
+  const response = await call(env, '/mcp', legacyRequest(access, method, params, origin));
+  return { status: response.status, body: await readRpc(response) };
 }
 
 export async function rpc(env, access, method, params, metadata) {

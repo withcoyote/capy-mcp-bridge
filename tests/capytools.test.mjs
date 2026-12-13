@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
+import contract from '../contracts/contract.json' with { type: 'json' };
 import { environment } from './d1.mjs';
 import { fakeCapy, rpc, tokens } from './helpers.mjs';
 import { capyTools, MAX_UPLOAD, OPERATIONS, OPTIONAL_WRITES } from '../src/capytools.mjs';
 
-const contract = JSON.parse(readFileSync(new URL('../contracts/contract.json', import.meta.url), 'utf8'));
 // Written out here, not read from the source, so a change to what the agent may do has to be made twice.
 const KEPT = ['attachments.download', 'attachments.list', 'captains.crew', 'captains.digest', 'captains.get', 'captains.list', 'docks.list', 'files.upload', 'folders.file', 'folders.list',
   'folders.pin', 'folders.threads', 'folders.unfile', 'folders.unpin', 'issues.comment', 'issues.comments', 'issues.create', 'issues.createLabel', 'issues.deleteLabel',
@@ -62,6 +61,18 @@ test('offers the bridge tools, the kept Capy operations and the inline upload, a
     assert.equal(tool.annotations.destructiveHint, !tool.annotations.readOnlyHint, tool.name);
   }
   assert.deepEqual(kept.filter(op => op.method !== 'GET').map(op => op.operation_id).sort(), WRITES);
+});
+
+test('a customized tool needs one contract route with a matching permission', async t => {
+  // Rebuild the catalog against altered in-memory rows without touching the pinned file.
+  const rows = contract.operations, update = rows.find(op => op.operation_id === 'automations.update');
+  t.after(() => { contract.operations = rows; });
+  for (const [variant, replacements] of [
+    ['missing', []], ['duplicate', [update, update]], ['misclassified', [{ ...update, category: 'read' }]],
+  ]) {
+    contract.operations = rows.filter(op => op !== update).concat(replacements);
+    await assert.rejects(import(`../src/capytools.mjs?${variant}`), /automations\.update/, variant);
+  }
 });
 
 test('reads the model catalog and an existing pull request review without starting work', async t => {
@@ -294,8 +305,8 @@ test('crew refusals preserve documented reasons but never upstream wording', asy
 });
 
 test('every operation off the list is refused by name, whatever its method, and nothing is sent to Capy', async t => {
-  // Nine operations newer than the allowlist have their own reviewed definitions in the Worker and their own tests;
-  // the contract's rows for them are never used. Everything else off the allowlist must be refused by name.
+  // These nine use the contract's routes with narrower tool definitions. Everything else
+  // outside the ordinary allowlist must be refused by name.
   const REVIEWED = ['models.list', 'reviews.pull', 'automations.get', 'automations.listRuns', 'automations.update', 'automations.cancelRun',
     'captains.addCrew', 'captains.removeCrew', 'reviews.updateFindingStatuses'];
   const w = await bridge(t), offList = contract.operations.filter(op => !KEPT.includes(op.operation_id)), ids = offList.map(op => op.operation_id);

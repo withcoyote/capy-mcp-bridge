@@ -1,0 +1,67 @@
+// Run explicitly after the build. Exercise both exported handlers without importing src/.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import pkg from '../package.json' with { type: 'json' };
+import { environment } from './d1.mjs';
+import { ORIGIN, connect, executionContext, legacyRequest, mockOwner, readRpc, rpcRequest } from './worker-client.mjs';
+
+test('compiled Worker handles OAuth, ChatGPT JSON, Claude SSE and an idle scheduled tick', async t => {
+  const env = { ...environment(), OAUTH_CLIENTS: 'chatgpt,claude', CALLBACK_HOSTS: '' };
+  t.after(() => env.DB.raw.close());
+  const owner = await mockOwner(t, env);
+  const { default: worker } = await import('../dist/worker.js');
+  const { ctx, pending } = executionContext();
+  const request = (path, init) => worker.fetch(new Request(ORIGIN + path, init), env, ctx);
+  const health = await request('/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { service: 'capy-wake-bridge', status: 'ok', problems: [] });
+  const denied = await request('/mcp', rpcRequest(null, 'tools/list'));
+  assert.equal(denied.status, 401);
+  assert.match(denied.headers.get('WWW-Authenticate'), /^Bearer /);
+  assert.equal((await request('/approve')).status, 403);
+
+  const chat = (await connect(request, env, owner)).body.access_token;
+  const claude = (await connect(request, env, owner, 'https://claude.ai/api/mcp/auth_callback')).body.access_token;
+  async function rpc(access, method, params) {
+    const legacy = access === claude;
+    const init = (legacy ? legacyRequest : rpcRequest)(access, method, params);
+    const response = await request('/mcp', init);
+    assert.equal(response.status, 200, method);
+    assert.equal(response.headers.get('Cache-Control'), 'private, no-store');
+    assert.match(response.headers.get('Content-Type'), legacy ? /^text\/event-stream/ : /^application\/json/);
+    const body = await readRpc(response);
+    assert.equal(body.id, 1);
+    assert.equal(body.error, undefined);
+    return body.result;
+  }
+
+  const server = { name: 'capy-wake-bridge', version: pkg.version };
+  const discovery = await rpc(chat, 'server/discover');
+  assert.deepEqual(discovery._meta['io.modelcontextprotocol/serverInfo'], server);
+  assert.ok(discovery.capabilities.events);
+  const session = await rpc(claude, 'initialize', {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
+  assert.deepEqual(session.serverInfo, server);
+  assert.ok(!session.capabilities.events);
+  const names = async access => (await rpc(access, 'tools/list')).tools.map(tool => tool.name);
+  const tools = await names(chat);
+  assert.ok(tools.includes('capy_projects_list') && tools.includes('bridge_thread_watch_add'));
+  assert.deepEqual(await names(claude), tools.filter(name => !['bridge_thread_watch_add', 'bridge_thread_watch_remove'].includes(name)));
+
+  assert.equal(pending.length, 0);
+  await worker.scheduled({}, env, ctx);
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  for (const access of [chat, claude]) {
+    const { structuredContent: status } = await rpc(access, 'tools/call', { name: 'bridge_status', arguments: {} });
+    assert.equal(status.target, env.TARGET);
+    assert.equal(status.active_subscriptions, 0);
+    assert.ok(Number.isFinite(Date.parse(status.last_tick)));
+  }
+  env.OAUTH_CLIENTS = 'claude';
+  assert.equal((await request('/mcp', rpcRequest(chat, 'tools/list'))).status, 401);
+  const bytes = readFileSync(new URL('../dist/worker.js', import.meta.url));
+  t.diagnostic('dist/worker.js · ' + bytes.length + ' bytes · SHA-256 ' + createHash('sha256').update(bytes).digest('hex'));
+});
