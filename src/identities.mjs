@@ -57,8 +57,13 @@ function registry(env) {
 // that profile; a malformed registry disables every profile. Other valid profiles can remain enabled
 // while an intentionally disabled profile waits for its credential binding to be provisioned.
 export function resolveProfile(env, id) {
+  const root = source(env);
+  return configuredProfile(root, registry(root), id);
+}
+
+function configuredProfile(root, entries, id) {
   if (typeof id !== 'string' || !ID.test(id)) return null;
-  const root = source(env), entries = registry(root), configured = entries && Object.hasOwn(entries, id) ? entries[id] : null;
+  const configured = entries && Object.hasOwn(entries, id) ? entries[id] : null;
   if (!configured || configured.enabled !== true || !text(configured.name, 100) ||
       !binding(configured.credential_binding) || !actor(configured.actor_id) ||
       !validTarget(configured.target) || !credential(root[configured.credential_binding])) return null;
@@ -72,11 +77,11 @@ function profileKey(profile) {
     profile.projectIds === '*' ? '*' : [...profile.projectIds].sort()]);
 }
 
-function environmentForProfile(env, profile) {
-  const root = source(env), result = { ...root };
+function environmentForProfile(root, entries, profile) {
+  const result = { ...root };
   // An individual tool receives only its selected Capy credential. Other profile credentials are
   // kept in the original Worker environment, reachable here only through the private WeakMap.
-  for (const item of Object.values(registry(root) ?? {})) if (binding(item.credential_binding)) delete result[item.credential_binding];
+  for (const item of Object.values(entries)) if (binding(item.credential_binding)) delete result[item.credential_binding];
   result.CAPY_API_KEY = root[profile.credentialBinding];
   result.ACTOR_ID = profile.actorId;
   result.TARGET = profile.target;
@@ -91,30 +96,37 @@ function environmentForProfile(env, profile) {
   return result;
 }
 
-export function identityEnabled(env) {
+function currentProfile(env) {
   const saved = resolved.get(env), profile = resolveProfile(env, identityId(env));
-  if (!profile) return false;
+  if (!profile) return null;
   if (!saved) {
     // A base environment is usable directly only for its implicit legacy identity. Configured
     // profiles must first be resolved, so arbitrary IDENTITY_ID properties cannot select credentials.
-    return env.BRIDGE_IDENTITIES_JSON === undefined && identityId(env) === LEGACY && env.CAPY_PROJECT_IDS === undefined;
+    return env.BRIDGE_IDENTITIES_JSON === undefined && identityId(env) === LEGACY && env.CAPY_PROJECT_IDS === undefined ? profile : null;
   }
   return saved.key === profileKey(profile) && saved.credential === source(env)[profile.credentialBinding] &&
     env.CAPY_API_KEY === saved.credential && env.ACTOR_ID === profile.actorId && env.TARGET === profile.target &&
     env.IDENTITY_ID === profile.id && env.OWNERSHIP_IDENTITY_ID === profile.id &&
-    JSON.stringify(env.CAPY_PROJECT_IDS) === JSON.stringify(profile.projectIds);
+    JSON.stringify(env.CAPY_PROJECT_IDS) === JSON.stringify(profile.projectIds) ? profile : null;
 }
 
-export function projectAllowed(env, projectId) {
-  if (!identityEnabled(env) || typeof projectId !== 'string' || !PROJECT.test(projectId)) return false;
-  const profile = resolveProfile(env, identityId(env));
-  return profile.projectIds === '*' || profile.projectIds.includes(projectId);
+export const identityEnabled = env => currentProfile(env) !== null;
+const permitsProject = (profile, id) => profile !== null && typeof id === 'string' && PROJECT.test(id) &&
+  (profile.projectIds === '*' || profile.projectIds.includes(id));
+export const projectAllowed = (env, id) => permitsProject(currentProfile(env), id);
+
+// Scope the validated profile to this synchronous pass. A later lookup must see any change
+// to the configured principal, credential or project list while upstream work was pending.
+export function filterProjectRows(env, rows, projectId) {
+  const profile = currentProfile(env);
+  return rows.filter(row => permitsProject(profile, projectId(row)));
 }
 
 export function allIdentityEnvironments(env) {
   const root = source(env), entries = registry(root);
   if (!entries) return [];
-  return Object.keys(entries).map(id => resolveProfile(root, id)).filter(Boolean).map(profile => environmentForProfile(root, profile));
+  return Object.keys(entries).map(id => configuredProfile(root, entries, id)).filter(Boolean)
+    .map(profile => environmentForProfile(root, entries, profile));
 }
 
 // Automatic feedback must recognize historical bridge-authored messages even if that
@@ -131,7 +143,7 @@ export function configuredBridgeActorIds(env) {
 export function identityConfigurationProblems(env) {
   const root = source(env), entries = registry(root);
   if (!entries) return ['identity_configuration_invalid'];
-  return Object.entries(entries).some(([id, profile]) => profile.enabled && !resolveProfile(root, id))
+  return Object.entries(entries).some(([id, profile]) => profile.enabled && !configuredProfile(root, entries, id))
     ? ['identity_unavailable'] : [];
 }
 
@@ -143,9 +155,14 @@ export async function resolveIdentityEnvironment(env, grant, now = Date.now()) {
   const row = await root.DB.prepare("SELECT gi.identity_id, MAX(t.expires_at) AS expires_at FROM oauth_grant_identities gi " +
     "JOIN oauth_tokens t ON t.grant_id = gi.grant_id WHERE gi.grant_id = ? AND t.kind IN ('access','refresh') AND t.expires_at > ? GROUP BY gi.identity_id")
     .bind(grant, now).first();
-  if (!row || row.expires_at <= Date.now() || (resolved.has(env) && identityId(env) !== row.identity_id)) return null;
-  const profile = resolveProfile(root, row.identity_id);
-  return profile ? environmentForProfile(root, profile) : null;
+  return row && row.expires_at > Date.now() ? environmentForGrantIdentity(env, row.identity_id) : null;
+}
+
+// Only use the identity returned by a live grant lookup, never a client-supplied ID.
+export function environmentForGrantIdentity(env, id) {
+  if (resolved.has(env) && identityId(env) !== id) return null;
+  const root = source(env), entries = registry(root), profile = configuredProfile(root, entries, id);
+  return profile ? environmentForProfile(root, entries, profile) : null;
 }
 
 // Called only after owner authentication (or by an operator's explicit database workflow). The

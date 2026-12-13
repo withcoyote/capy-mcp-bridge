@@ -192,48 +192,74 @@ const stateValue = async (env, key) => (await env.DB.prepare('SELECT value FROM 
 // seen from outside, as /health not answering.
 export async function health(env, now = Date.now()) {
   if (!identityEnabled(env)) return { status: 'degraded', problems: ['identity_disabled'] };
-  const identity = identityId(env), deliveryProject = projectScope(env, "json_extract(body, '$.data.projectId')"), watchProject = projectScope(env, 'project');
-  const all = async (sql, ...values) => (await env.DB.prepare(sql).bind(...values).all()).results;
-  const live = await all('SELECT name, min(created_at) AS since FROM subscriptions sub WHERE identity_id = ? AND ' + AVAILABLE_SUB + ' GROUP BY name', identity, now, now);
-  const state = Object.fromEntries((await all("SELECT key, value FROM state WHERE identity_id = ? AND key IN ('last_tick', 'last_scan', 'last_ok_scan')", identity)).map(row => [row.key, row.value]));
-  const missing = await all(`SELECT 1 FROM subscriptions sub WHERE sub.identity_id = ? AND NOT (${AVAILABLE_SUB})
-    UNION ALL SELECT 1 FROM state s WHERE s.identity_id = ? AND
-    ((s.key GLOB ? AND NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.identity_id = s.identity_id
-      AND s.key = ${expectedKeySql} AND ${AVAILABLE_SUB}))
-    OR (s.key GLOB ? AND CAST(s.value AS REAL) > ?
-      AND NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.identity_id = s.identity_id AND s.key = ? || sub.name
-        AND CAST(s.value AS REAL) = sub.expires_at AND ${AVAILABLE_SUB}))) LIMIT 1`,
-  identity, now, now, identity, EXPECTED + '*', EXPECTED, now, now, LEGACY_EXPECTED + '*', now - LIFETIME_MS, LEGACY_EXPECTED, now, now);
-  const problems = [];
-  if (missing.length) problems.push('subscription_lapsed');
-  if ((live.length || missing.length) && !(Date.parse(state.last_tick) > now - STALE_MS)) problems.push('schedule_stopped');
-  else if (live.length && Math.max(Number(state.last_ok_scan ?? 0), ...live.map(sub => sub.since)) <= now - FAILING_MS) {
-    const result = JSON.parse(state.last_scan ?? 'null')?.result;
-    problems.push(result && result !== 'ok' ? result : 'scan_stale');
-  }
-  const [last] = await all("SELECT state FROM deliveries WHERE identity_id = ? AND state IN ('delivered', 'failed', 'refused', 'not_sent') AND updated_at > ? AND " + deliveryProject.sql + ' ORDER BY updated_at DESC LIMIT 1', identity, now - 24 * 60 * MINUTE, ...deliveryProject.values);
-  const [retrying] = await all("SELECT 1 FROM deliveries WHERE identity_id = ? AND state IN ('pending', 'sending') AND attempts >= 3 AND " + deliveryProject.sql + ' LIMIT 1', identity, ...deliveryProject.values);
-  if (retrying || (last && last.state !== 'delivered')) problems.push('deliveries_failing');
-  if ((await all('SELECT 1 FROM watches WHERE identity_id = ? AND problem IS NOT NULL AND ' + watchProject.sql + ' LIMIT 1', identity, ...watchProject.values)).length) problems.push('watch_unreadable');
-  return { status: problems.length ? 'degraded' : 'ok', problems };
+  return eventSnapshot(env, now);
 }
 
 export async function status(env, grant, now = Date.now()) {
   if (!identityEnabled(env)) throw new CapyError('identity_disabled');
-  const identity = identityId(env), project = projectScope(env, 'project'), deliveryProject = projectScope(env, "json_extract(body, '$.data.projectId')");
-  const one = async (sql, ...values) => Object.values(await env.DB.prepare(sql).bind(...values).first())[0];
-  const sent = (await env.DB.prepare('SELECT state, count(*) AS n FROM deliveries WHERE identity_id = ? AND created_at > ? AND ' + deliveryProject.sql + ' GROUP BY state')
-    .bind(identity, now - 24 * 60 * MINUTE, ...deliveryProject.values).all()).results;
+  const report = await eventSnapshot(env, now, { grant });
+  if (!identityEnabled(env)) throw new CapyError('identity_disabled');
+  return report;
+}
+
+// One D1 transaction per identity. Only the authenticated tool needs counts and scan details.
+// Delivery health uses update time, but the daily totals count deliveries created in the window.
+async function eventSnapshot(env, now, details) {
+  const identity = identityId(env), day = now - 24 * 60 * MINUTE;
+  const project = projectScope(env, 'project'), delivery = projectScope(env, "json_extract(body, '$.data.projectId')");
+  const queries = [
+    env.DB.prepare('SELECT name, min(created_at) AS since FROM subscriptions sub WHERE identity_id = ? AND ' + AVAILABLE_SUB + ' GROUP BY name')
+      .bind(identity, now, now),
+    env.DB.prepare("SELECT key, value FROM state WHERE identity_id = ? AND key IN ('last_tick', 'last_scan', 'last_ok_scan')").bind(identity),
+    env.DB.prepare(`SELECT 1 FROM subscriptions sub WHERE sub.identity_id = ? AND NOT (${AVAILABLE_SUB})
+      UNION ALL SELECT 1 FROM state s WHERE s.identity_id = ? AND
+      ((s.key GLOB ? AND NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.identity_id = s.identity_id
+        AND s.key = ${expectedKeySql} AND ${AVAILABLE_SUB}))
+      OR (s.key GLOB ? AND CAST(s.value AS REAL) > ?
+        AND NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.identity_id = s.identity_id AND s.key = ? || sub.name
+          AND CAST(s.value AS REAL) = sub.expires_at AND ${AVAILABLE_SUB}))) LIMIT 1`)
+      .bind(identity, now, now, identity, EXPECTED + '*', EXPECTED, now, now, LEGACY_EXPECTED + '*', now - LIFETIME_MS, LEGACY_EXPECTED, now, now),
+    env.DB.prepare(`SELECT state FROM deliveries WHERE identity_id = ? AND state IN ('delivered', 'failed', 'refused', 'not_sent')
+      AND updated_at > ? AND ${delivery.sql} ORDER BY updated_at DESC LIMIT 1`).bind(identity, day, ...delivery.values),
+    env.DB.prepare(`SELECT 1 FROM deliveries WHERE identity_id = ? AND state IN ('pending', 'sending') AND attempts >= 3
+      AND ${delivery.sql} LIMIT 1`).bind(identity, ...delivery.values),
+    env.DB.prepare(details
+      ? 'SELECT count(*) AS watched, count(*) FILTER (WHERE problem IS NOT NULL) AS unreadable FROM watches WHERE identity_id = ? AND ' + project.sql
+      : 'SELECT 1 AS unreadable FROM watches WHERE identity_id = ? AND problem IS NOT NULL AND ' + project.sql + ' LIMIT 1')
+      .bind(identity, ...project.values),
+  ];
+  if (details) queries.push(
+    env.DB.prepare('SELECT count(*) AS active FROM subscriptions WHERE identity_id = ? AND grant_id = ? AND expires_at > ?')
+      .bind(identity, details.grant, now),
+    env.DB.prepare(`SELECT count(*) AS watched, count(*) FILTER (WHERE NOT
+      (seen_updated_at IS updated_at AND assigned = seen_assigned AND mentioned = seen_mentioned)) AS waiting
+      FROM issues WHERE identity_id = ? AND ${project.sql}`).bind(identity, ...project.values),
+    env.DB.prepare('SELECT state, count(*) AS n FROM deliveries WHERE identity_id = ? AND created_at > ? AND ' + delivery.sql + ' GROUP BY state')
+      .bind(identity, day, ...delivery.values),
+  );
+  const [live, records, missing, [last], retrying, [watches], subscriptions, issues, sent] =
+    (await env.DB.batch(queries)).map(row => row.results);
+  const state = Object.fromEntries(records.map(row => [row.key, row.value]));
+  const problems = [];
+  if (missing.length) problems.push('subscription_lapsed');
+  const stopped = (live.length || missing.length) && !(Date.parse(state.last_tick) > now - STALE_MS);
+  const stale = !stopped && live.length && Math.max(Number(state.last_ok_scan ?? 0), ...live.map(sub => sub.since)) <= now - FAILING_MS;
+  const scan = details || stale ? JSON.parse(state.last_scan ?? 'null') : null;
+  if (stopped) problems.push('schedule_stopped');
+  else if (stale) problems.push(scan?.result && scan.result !== 'ok' ? scan.result : 'scan_stale');
+  if (retrying.length || (last && last.state !== 'delivered')) problems.push('deliveries_failing');
+  if (watches?.unreadable) problems.push('watch_unreadable');
+  const health = { status: problems.length ? 'degraded' : 'ok', problems };
+  if (!details) return health;
   return {
-    target: env.TARGET,
-    health: await health(env, now),
-    active_subscriptions: await one('SELECT count(*) FROM subscriptions WHERE identity_id = ? AND grant_id = ? AND expires_at > ?', identity, grant, now),
-    issues_watched: await one('SELECT count(*) FROM issues WHERE identity_id = ? AND ' + project.sql, identity, ...project.values),
-    threads_watched: await one('SELECT count(*) FROM watches WHERE identity_id = ? AND ' + project.sql, identity, ...project.values),
-    issues_waiting: await one('SELECT count(*) FROM issues WHERE identity_id = ? AND NOT (seen_updated_at IS updated_at AND assigned = seen_assigned AND mentioned = seen_mentioned) AND ' + project.sql, identity, ...project.values),
-    last_scan: JSON.parse(await stateValue(env, 'last_scan') ?? 'null'),
+    target: env.TARGET, health,
+    active_subscriptions: subscriptions[0].active,
+    issues_watched: issues[0].watched,
+    threads_watched: watches.watched,
+    issues_waiting: issues[0].waiting,
+    last_scan: scan,
     deliveries_last_day: Object.fromEntries(sent.map(row => [row.state, row.n])),
-    last_tick: await stateValue(env, 'last_tick'),
+    last_tick: state.last_tick ?? null,
   };
 }
 
@@ -283,16 +309,19 @@ async function scan(env, now) {
 }
 
 // One scheduled run: clear what has expired, look for news, send what is due.
-export async function tick(env, now = Date.now()) {
+export async function tick(env, now = Date.now(), { expireOAuth = true } = {}) {
   if (!identityEnabled(env)) return;
   const identity = identityId(env);
   const started = Date.now(), clock = () => now + Date.now() - started;
   await env.DB.batch([
     ...await rememberSubscriptions(env, identity),
     env.DB.prepare(PRUNE_SUBSCRIPTIONS).bind(identity, now, now),
-    env.DB.prepare('DELETE FROM oauth_requests WHERE expires_at <= ?').bind(now),
-    env.DB.prepare('DELETE FROM oauth_tokens WHERE expires_at <= ?').bind(now),
-    env.DB.prepare('DELETE FROM oauth_spent_refresh WHERE expires_at <= ?').bind(now),
+    // Only one profile needs to include the shared expiry sweep in its existing batch.
+    ...(expireOAuth ? [
+      env.DB.prepare('DELETE FROM oauth_requests WHERE expires_at <= ?').bind(now),
+      env.DB.prepare('DELETE FROM oauth_tokens WHERE expires_at <= ?').bind(now),
+      env.DB.prepare('DELETE FROM oauth_spent_refresh WHERE expires_at <= ?').bind(now),
+    ] : []),
     env.DB.prepare("DELETE FROM deliveries WHERE identity_id = ? AND state NOT IN ('pending', 'sending') AND updated_at <= ?").bind(identity, now - RETAIN_MS),
   ]);
   try { await scan(env, now); } catch { console.error(JSON.stringify({ event: 'scan_failed' })); }

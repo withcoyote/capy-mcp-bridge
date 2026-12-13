@@ -39,6 +39,9 @@ test('the owner, signed in through Access, approves by typing the pairing code a
   assert.equal(form.status, 200);
   const shown = await form.text();
   assert.match(shown, /<form method="post" action="\/approve">/);
+  assert.match(shown, /<input type="hidden" name="identity_id" value="legacy">/);
+  assert.match(shown, /Kiwi — all projects available to this account/);
+  assert.doesNotMatch(shown, /<select/);
   // The owner sees the same notice above the form, before approving anything.
   assert.ok(shown.indexOf('Before you approve') > 0 && shown.indexOf('Before you approve') < shown.indexOf('<form'));
   const typed = s.pairing.slice(0, 4).toLowerCase() + '-' + s.pairing.slice(4) + ' ';
@@ -170,7 +173,28 @@ const identities = env => {
   return env;
 };
 
-test('only the protected owner page lists profiles and requires an explicit selection in a configured deployment', async t => {
+test('one enabled configured profile is shown directly and rechecked at final confirmation', async t => {
+  const env = identities(bridge(t)), s = await signIn(env), entries = JSON.parse(env.BRIDGE_IDENTITIES_JSON);
+  entries.legacy.enabled = false;
+  env.BRIDGE_IDENTITIES_JSON = JSON.stringify(entries);
+  const html = await (await open(env, await token())).text();
+  assert.doesNotMatch(html, /<select|Tundra|kiwi_test/);
+  assert.match(html, /Kiwi &amp; friends &lt;test&gt; — 2 approved projects/);
+  assert.match(html, /<input type="hidden" name="identity_id" value="kiwi">/);
+  assert.equal((await submit(env, await token(), s.pairing)).status, 400, 'a configured profile still has to be submitted');
+  assert.equal((await submit(env, await token(), s.pairing, ORIGIN, 'legacy')).status, 400);
+  const reviewed = await (await submit(env, await token(), s.pairing, ORIGIN, 'kiwi')).text();
+  assert.equal(confirmValue(reviewed), s.request);
+  assert.equal(approved(env), 0);
+  delete env.CAPY_KIWI_API_KEY;
+  assert.equal((await submit(env, await token(), s.pairing, ORIGIN, 'kiwi', s.request)).status, 400);
+  assert.equal(approved(env), 0);
+  env.CAPY_KIWI_API_KEY = 'kiwi_test';
+  assert.match(await (await submit(env, await token(), s.pairing, ORIGIN, 'kiwi', s.request)).text(), /Approved/);
+  assert.equal(approved(env), 1);
+});
+
+test('only the protected owner page lists profiles and requires an explicit selection when several are enabled', async t => {
   const env = identities(bridge(t)), s = await signIn(env);
   const form = await open(env, await token()), html = await form.text();
   assert.match(html, /<select name="identity_id" required>/);

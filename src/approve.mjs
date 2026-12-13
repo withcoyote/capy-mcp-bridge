@@ -64,13 +64,18 @@ export async function isOwner(request, env, now = Date.now()) {
 }
 
 const escape = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+const hidden = (name, value) => '<input type="hidden" name="' + name + '" value="' + escape(value) + '">';
 function approvalForm(env) {
   const profiles = allIdentityEnvironments(env);
   if (!profiles.length) return '<p>No connection profiles are currently configured and enabled.</p>';
-  const choices = profiles.map(profile => '<option value="' + escape(identityId(profile)) + '">' + escape(profile.BRIDGE_PROFILE_NAME) +
-    ' — ' + (profile.CAPY_PROJECT_IDS === '*' ? 'all projects available to this account' : profile.CAPY_PROJECT_IDS.length + ' approved projects') + '</option>').join('');
+  const label = profile => escape(profile.BRIDGE_PROFILE_NAME) + ' — ' +
+    (profile.CAPY_PROJECT_IDS === '*' ? 'all projects available to this account' : profile.CAPY_PROJECT_IDS.length + ' approved projects');
+  const choice = profiles.length === 1
+    ? 'Connection profile <strong>' + label(profiles[0]) + '</strong>' + hidden('identity_id', identityId(profiles[0]))
+    : '<label>Connection profile <select name="identity_id" required><option value="" selected disabled>Choose a profile</option>' +
+      profiles.map(profile => '<option value="' + escape(identityId(profile)) + '">' + label(profile) + '</option>').join('') + '</select></label>';
   return '<form method="post" action="/approve"><label>Pairing code <input name="code" autocomplete="off" autofocus required></label> ' +
-    '<label>Connection profile <select name="identity_id" required><option value="" selected disabled>Choose a profile</option>' + choices + '</select></label> <button>Review the sign-in</button></form>';
+    choice + ' <button>Review the sign-in</button></form>';
 }
 // A page with the form on it. Under the no-referrer policy the other pages carry, a browser posts a form with
 // the word null as its Origin, and the check below would refuse the page's own form. same-origin makes the
@@ -98,7 +103,6 @@ async function review(env, row, code, id, profile, now) {
   const app = CLIENT_NAMES[clientProfile([row.redirect_uri], env)];
   const connector = /^https:\/\/chatgpt\.com\/connector\/oauth\/([A-Za-z0-9_-]+)$/.exec(row.redirect_uri)?.[1];
   const minutes = Math.max(0, Math.floor((now - row.created_at) / 60_000));
-  const hidden = (name, value) => '<input type="hidden" name="' + name + '" value="' + escape(value) + '">';
   const response = page('Check this sign-in before you approve it', [
     '<strong>Warning:</strong> if someone else sent you this code or asked you to approve it, do not approve it. That is how a stranger ' +
       'gets a connection that uses your Capy account. Approve only a sign-in you started yourself, from an app and address you recognise.',
@@ -121,11 +125,11 @@ async function review(env, row, code, id, profile, now) {
 
 export async function approve(request, env, now = Date.now()) {
   if (!await isOwner(request, env, now)) return refused();
-  if (request.method === 'GET') return form(env, 'Approve a connection', ['Enter the pairing code shown in the app you are connecting from, then choose the Capy account this connection may use. The next page shows the app and address behind the code before anything is approved. Approve only a connection you started yourself.']);
+  if (request.method === 'GET') return form(env, 'Approve a connection', ['Enter the pairing code shown in the app and check which Capy account this connection may use. The next page shows the app and address behind the code before anything is approved. Approve only a connection you started yourself.']);
   // A form posted from another site would carry the owner's login with it, so only this page's own form counts.
   if (request.headers.get('Origin') !== new URL(request.url).origin) { console.log(JSON.stringify({ event: 'approval', refused: 'origin' })); return refused(); }
   const body = await boundedText(request, 2048);
-  if (body === null) return form(env, 'Approval request too large', ['Enter the pairing code and choose a connection profile.'], 413);
+  if (body === null) return form(env, 'Approval request too large', ['Enter the pairing code and check the connection profile.'], 413);
   const fields = new URLSearchParams(body);
   const code = (fields.get('code') ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   // Only the protected owner form selects a profile. Existing single-profile operator workflows

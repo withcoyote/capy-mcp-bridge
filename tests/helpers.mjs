@@ -66,11 +66,11 @@ export async function legacyRpc(env, access, method, params = {}, origin) {
 }
 
 const META = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } };
-export async function rpc(env, access, method, params = {}) {
+export async function rpc(env, access, method, params = {}, metadata = {}) {
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': method };
   if (access) headers.Authorization = 'Bearer ' + access;
   if (params.name && method === 'tools/call') headers['mcp-name'] = params.name;
-  const response = await call(env, '/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: META } }) });
+  const response = await call(env, '/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: { ...META, ...metadata } } }) });
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
 

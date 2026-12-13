@@ -216,14 +216,15 @@ test('code exchange and refresh preserve the approved identity despite caller pr
   const env = configured(), s = await approvedCode(env, 'kiwi_crew');
   const issued = await exchange(env, s, { identity_id: 'tundra_crew', actor_id: 'user_tundra_crew', profile: 'legacy' });
   assert.equal(issued.status, 200); const body = await issued.json();
-  const grant = await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + body.access_token, 'X-Identity': 'legacy' } }), env);
+  const { grant, identity, client } = await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + body.access_token, 'X-Identity': 'legacy' } }), env);
   assert.equal(grant, s.request);
+  assert.deepEqual([identity.IDENTITY_ID, client], ['kiwi_crew', 'chatgpt']);
   assert.equal((await resolveIdentityEnvironment(env, grant)).IDENTITY_ID, 'kiwi_crew');
   const renewed = await refresh(env, s, body, { identity_id: 'legacy', target: 'tundra' });
   assert.equal(renewed.status, 200);
   assert.equal(env.DB.raw.prepare('SELECT identity_id FROM oauth_grant_identities WHERE grant_id=?').get(grant).identity_id, 'kiwi_crew');
   const next = await renewed.json();
-  assert.equal(await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + next.access_token } }), env), grant);
+  assert.equal((await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + next.access_token } }), env)).grant, grant);
 });
 
 test('a disabled profile cannot redeem a code, use access credentials or refresh', async () => {
@@ -267,7 +268,7 @@ test('identity-aware refresh retains same-client replay revocation and isolates 
   const results = await Promise.all([refresh(env, first, body), refresh(env, first, body)]);
   assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
   assert.equal(env.DB.raw.prepare('SELECT count(*) n FROM oauth_tokens WHERE grant_id=?').get(first.request).n, 0);
-  assert.equal(await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + otherBody.access_token } }), env), other.request);
+  assert.equal((await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + otherBody.access_token } }), env)).grant, other.request);
 });
 
 function expireWhileHashing(t, target, start, end) {
@@ -288,6 +289,36 @@ test('access expiry during hashing cannot authenticate using the grant’s still
   assert.equal(await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + body.access_token } }), env), null);
   observed();
   assert.equal((await resolveIdentityEnvironment(env, s.request)).IDENTITY_ID, 'kiwi', 'the grant remains renewable, but its expired access credential does not authenticate');
+});
+
+test('MCP rechecks the same bearer, immutable binding and current settings across the two entry reads', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const scenarios = [
+    ['unchanged', 0],
+    ['access revoked with refresh still live', 1, env => env.DB.raw.exec("DELETE FROM oauth_tokens WHERE kind='access'")],
+    ['grant rebound to another enabled profile', 1, env => env.DB.raw.exec(`INSERT OR REPLACE INTO oauth_grant_identities
+      SELECT grant_id, 'legacy', approved_at FROM oauth_grant_identities`)],
+    ['access expired while reading the client', 2, () => { now += 3_600_000; }],
+    ['client paused', 2, env => { env.OAUTH_CLIENTS = 'claude'; }],
+    ['credential rotated', 2, env => { env.CAPY_KIWI_API_KEY = 'rotated_test'; }],
+    ['identity disabled', 2, env => change(env, entries => { entries.kiwi.enabled = false; })],
+  ];
+  for (const [label, after, mutate] of scenarios) {
+    const env = configured(), s = await approvedCode(env, 'kiwi'), body = await (await exchange(env, s)).json();
+    const prepare = env.DB.prepare;
+    let reads = 0;
+    env.DB.prepare = sql => ({ bind: (...args) => ({ first: async () => {
+      const row = await prepare(sql).bind(...args).first();
+      if (++reads === after) mutate(env);
+      return row;
+    } }) });
+    const connection = await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + body.access_token } }), env);
+    assert.equal(reads, 2, label);
+    assert.equal(connection?.grant ?? null, after ? null : s.request, label);
+    assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM oauth_tokens WHERE kind='refresh' AND expires_at>?").get(now).n, 1, label);
+    env.DB.raw.close();
+  }
 });
 
 test('a code expiring during PKCE verification cannot mint either token', async t => {

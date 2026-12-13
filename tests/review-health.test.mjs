@@ -45,7 +45,7 @@ test('a failed health read for one identity cannot hide behind a healthy first i
     return { ...statement, bind: (...values) => {
       const bound = statement.bind(...values);
       if (values[0] !== 'kiwi_crew') return bound;
-      return { ...bound, all: async () => { throw new Error('private database detail'); } };
+      return { ...bound, now: () => { throw new Error('private database detail'); } };
     } };
   };
   const result = await readHealth(env);

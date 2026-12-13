@@ -1,13 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { environment } from './d1.mjs';
-import { registerCrewWorker } from '../src/crew.mjs';
-import { resolveIdentityEnvironment } from '../src/identities.mjs';
+import { ownershipFixture, PROJECT } from './ownership-fixtures.mjs';
 import { OwnershipError, claimOwnership, ownershipRecord, runOwnedMutation } from '../src/ownership.mjs';
 import { runOwnedCreation, reconcileOwnedCreation } from '../src/owned-creation.mjs';
 
-const PROJECT = 'project_shared';
 const resource = id => ({ kind: 'thread', id, project_id: PROJECT });
 const success = (id = 'thread_created', extra = {}) => ({ content: [{ type: 'text', text: 'Synthetic created item' }], structuredContent: { id, projectId: PROJECT, ...extra } });
 const failed = (status, extra = {}) => ({ isError: true, content: [{ type: 'text', text: 'Synthetic refusal' }], structuredContent: { error: { code: 'upstream_http_error', status, ...extra } } });
@@ -16,25 +13,7 @@ const descriptor = (operation = 'threads.create', extra = {}) => ({ operation, p
 const rejected = (promise, reason) => assert.rejects(promise, e => e instanceof OwnershipError && (!reason || e.reason === reason));
 const proof = (w, request_id = 'creation_one') => ({ worker_id: w.worker_id, worker_token: w.worker_token, request_id });
 
-async function fixture(t) {
-  const root = { ...environment(), DOT_ROUTING_ENABLED: 'true', OWNERSHIP_ENABLED: 'true', OWNERSHIP_NAMESPACE: 'capy_org_fixture',
-    CHATGPT_CAPY_KEY: 'chatgpt_fixture_key', TUNDRA_CAPY_KEY: 'tundra_fixture_key',
-    BRIDGE_IDENTITIES_JSON: JSON.stringify({
-      chatgpt: { name: 'ChatGPT', credential_binding: 'CHATGPT_CAPY_KEY', actor_id: 'actor_chatgpt', target: 'tundra', project_ids: [PROJECT], enabled: true },
-      tundra: { name: 'Tundra', credential_binding: 'TUNDRA_CAPY_KEY', actor_id: 'actor_tundra', target: 'tundra', project_ids: [PROJECT], enabled: true },
-    }) };
-  t.after(() => root.DB.raw.close());
-  const at = Date.now();
-  for (const id of ['chatgpt', 'tundra']) {
-    root.DB.raw.prepare('INSERT INTO oauth_clients VALUES(?,?,?)').run('client_' + id, '["https://chatgpt.com/connector_platform_oauth_redirect"]', at);
-    root.DB.raw.prepare('INSERT INTO oauth_tokens VALUES(?,?,?,?,?,?)').run('hash_' + id, 'access', 'client_' + id, 'grant_' + id, at, at + 86400000);
-    root.DB.raw.prepare('INSERT INTO oauth_grant_identities VALUES(?,?,?)').run('grant_' + id, id, at);
-  }
-  const ga = 'grant_chatgpt', gb = 'grant_tundra';
-  const a = await resolveIdentityEnvironment(root, ga), b = await resolveIdentityEnvironment(root, gb);
-  const wa = await registerCrewWorker(a, ga, { name: 'Creator ChatGPT' }), wb = await registerCrewWorker(b, gb, { name: 'Creator Tundra' });
-  return { root, a, b, wa, wb, ga, gb, pa: proof(wa), pb: proof(wb) };
-}
+const fixture = t => ownershipFixture(t, proof);
 const create = (f, execute, value = descriptor(), p = f.pa) => runOwnedCreation(f.a, f.ga, p, value, execute);
 
 test('thread creation binds ownership atomically and returns a replay receipt without another request', async t => {

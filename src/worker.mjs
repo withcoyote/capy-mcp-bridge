@@ -3,7 +3,7 @@ import { handleMcp } from './mcp.mjs';
 import { health, tick } from './events.mjs';
 import { approve } from './approve.mjs';
 import { tickCrew } from './crew-events.mjs';
-import { allIdentityEnvironments, identityConfigurationProblems, resolveIdentityEnvironment } from './identities.mjs';
+import { allIdentityEnvironments, identityConfigurationProblems } from './identities.mjs';
 import { tickWorkFeedback } from './work-feedback.mjs';
 import { ownerRecovery } from './ownership-recovery.mjs';
 
@@ -34,9 +34,8 @@ const routes = {
   'POST /owner-recovery': ownerRecovery,
   'POST /token': token,
   'POST /mcp': async (request, env, ctx) => {
-    const grant = await grantOf(request, env);
-    const identity = grant && await resolveIdentityEnvironment(env, grant);
-    return identity ? handleMcp(request, identity, grant, ctx) : unauthorized(request);
+    const connection = await grantOf(request, env);
+    return connection ? handleMcp(request, connection, ctx) : unauthorized(request);
   },
 };
 
@@ -50,14 +49,15 @@ export default {
     catch { console.error(JSON.stringify({ event: 'request_failed', path })); return plain({ error: 'service_unavailable' }, 503); }
   },
   async scheduled(controller, env, ctx) {
-    // A principal is resolved once per iteration. No mutable shared credential is switched
-    // between requests, and a disabled/missing-key profile starts no scans or callbacks.
-    ctx.waitUntil(Promise.allSettled(allIdentityEnvironments(env).map(async identity => {
-        await tick(identity);
-        if (identity.DOT_ROUTING_ENABLED === 'true') await tickCrew(identity);
-        if (identity.OWNERSHIP_ENABLED === 'true') await tickWorkFeedback(identity);
-      })).then(results => {
-        for (const result of results) if (result.status === 'rejected') console.error(JSON.stringify({ event: 'identity_tick_failed' }));
-      }));
+    // Share only the database-wide maintenance promises for this run. Each profile
+    // still scans, claims and signs independently, even if another profile is slow.
+    const maintenance = {}, now = Date.now();
+    ctx.waitUntil(Promise.allSettled(allIdentityEnvironments(env).map(async (identity, index) => {
+      await tick(identity, now, { expireOAuth: index === 0 });
+      if (identity.DOT_ROUTING_ENABLED === 'true') await tickCrew(identity, Date.now(), maintenance);
+      if (identity.OWNERSHIP_ENABLED === 'true') await tickWorkFeedback(identity, maintenance);
+    })).then(results => {
+      for (const result of results) if (result.status === 'rejected') console.error(JSON.stringify({ event: 'identity_tick_failed' }));
+    }));
   },
 };

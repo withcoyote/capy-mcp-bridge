@@ -52,7 +52,6 @@ CREATE TABLE IF NOT EXISTS workspace_agent_runs (
   conversation_key TEXT NOT NULL, state TEXT NOT NULL, run_id TEXT, conversation_url TEXT, run_status TEXT,
   error_code TEXT, http_status INTEGER, lease TEXT, lease_expires_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(grant_id, request_id));
-CREATE INDEX IF NOT EXISTS workspace_agent_runs_owner ON workspace_agent_runs(grant_id, request_id);
 
 -- Dot 2 optional routing: crew-schema.sql
 -- Optional logical-worker routing. All times are epoch milliseconds. Worker names and roles are

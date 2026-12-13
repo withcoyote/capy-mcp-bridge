@@ -2,7 +2,7 @@
 // A sign-in is approved by pairing code, either on the owner's page behind Cloudflare Access (approve.mjs)
 // or by a row update that only someone with access to the Cloudflare account can make.
 import { b64url, boundedText, randomToken, sha256, sha256hex } from './crypto.mjs';
-import { resolveProfile } from './identities.mjs';
+import { environmentForGrantIdentity, identityEnabled, resolveProfile } from './identities.mjs';
 
 const MAX_CLIENTS = 10, MAX_PENDING = 5, UNUSED_CLIENT_MS = 10 * 60_000, MAX_BODY = 16384;
 const UNUSED = 'id NOT IN (SELECT client_id FROM oauth_tokens) AND id NOT IN (SELECT client_id FROM oauth_requests)';
@@ -284,15 +284,26 @@ export async function token(request, env, now) {
   return oauthError('unsupported_grant_type');
 }
 
-// Returns the id of the approved sign-in the token belongs to, or null. Subscriptions are kept per sign-in.
+// Resolve this bearer and its approved principal first. The client lookup rechecks the
+// exact access row and binding, so a refresh token cannot keep an expired bearer alive.
 export async function grantOf(request, env, now) {
   const clock = () => now ?? Date.now();
   const bearer = /^Bearer ([A-Za-z0-9_-]{20,200})$/.exec(request.headers.get('Authorization') ?? '')?.[1];
   if (!bearer) return null;
   const hash = await sha256hex(bearer);
-  const row = await env.DB.prepare("SELECT t.grant_id, gi.identity_id, t.expires_at FROM oauth_tokens t JOIN oauth_grant_identities gi ON gi.grant_id = t.grant_id " +
+  const row = await env.DB.prepare("SELECT t.grant_id, t.client_id, gi.identity_id, t.expires_at FROM oauth_tokens t JOIN oauth_grant_identities gi ON gi.grant_id = t.grant_id " +
     "WHERE t.hash = ? AND t.kind = 'access' AND t.expires_at > ?").bind(hash, clock()).first();
-  return row && row.expires_at > clock() && resolveProfile(env, row.identity_id) ? row.grant_id : null;
+  if (!row || !(row.expires_at > clock()) || typeof row.grant_id !== 'string' || !row.grant_id.length || row.grant_id.length > 200) return null;
+  const identity = environmentForGrantIdentity(env, row.identity_id);
+  if (!identity) return null;
+  const live = await env.DB.prepare(`SELECT c.redirect_uris, t.expires_at FROM oauth_tokens t
+    JOIN oauth_clients c ON c.id = t.client_id JOIN oauth_grant_identities gi ON gi.grant_id = t.grant_id
+    WHERE t.hash = ? AND t.kind = 'access' AND t.grant_id = ? AND t.client_id = ? AND gi.identity_id = ? AND t.expires_at > ?`)
+    .bind(hash, row.grant_id, row.client_id, row.identity_id, clock()).first();
+  if (!live || !(Math.min(row.expires_at, live.expires_at) > clock()) || !identityEnabled(identity)) return null;
+  let client;
+  try { client = clientProfile(JSON.parse(live.redirect_uris), env); } catch { return null; }
+  return client ? { grant: row.grant_id, identity, client } : null;
 }
 
 export const unauthorized = request => json({ error: 'unauthorized' }, 401,

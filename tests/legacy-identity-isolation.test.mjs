@@ -250,6 +250,30 @@ test('health and status expose only the selected identity\'s watches, scans and 
   assert.ok(b.id);
 });
 
+test('status reads one project-scoped snapshot and distinguishes recent updates from recent deliveries', async t => {
+  const w = await fixture(t), env = w.kiwi_crew, db = env.DB.raw;
+  const sub = await w.subscribe('kiwi_crew'), tick = new Date(w.now).toISOString(), scan = { result: 'ok', checked: 3 };
+  db.prepare("INSERT INTO state(identity_id,key,value) VALUES ('kiwi_crew','last_tick',?),('kiwi_crew','last_scan',?)").run(tick, JSON.stringify(scan));
+  db.exec(`INSERT INTO issues(identity_id,id,code,project,assigned,mentioned,updated_at,closed,first_seen,seen_assigned,seen_mentioned,seen_updated_at)
+    VALUES ('kiwi_crew','issue_1','A-1','project_harbor',1,0,'now',0,1,1,0,'now'),
+           ('kiwi_crew','issue_2','A-2','project_lagoon',1,0,'now',0,1,1,0,NULL),
+           ('kiwi_crew','issue_3','A-3','project_harbor',0,1,'now',0,1,0,0,'now'),
+           ('kiwi_crew','issue_4','A-4','project_outside',1,0,'now',0,1,0,0,'now');
+    INSERT INTO watches(identity_id,thread,enrollment,project,added_at,problem)
+    VALUES ('kiwi_crew','jam_allowed','in','project_harbor',1,NULL), ('kiwi_crew','jam_hidden','out','project_outside',1,'private');`);
+  await w.queue('kiwi_crew', sub.id, event('evt_recent_update'));
+  db.prepare("UPDATE deliveries SET state='failed', created_at=?, updated_at=?").run(w.now - 24 * HOUR, w.now - 24 * HOUR + 1);
+  const batch = t.mock.method(env.DB, 'batch');
+  const report = await status(env, 'grant_kiwi_crew');
+  assert.equal(batch.mock.callCount(), 1);
+  assert.deepEqual(report, { target: 'kiwi', active_subscriptions: 1, issues_watched: 3, issues_waiting: 2, threads_watched: 1,
+    deliveries_last_day: {}, last_tick: tick, last_scan: scan, health: { status: 'degraded', problems: ['deliveries_failing'] } });
+  assert.deepEqual(await health(env), report.health);
+  assert.equal(batch.mock.callCount(), 2);
+  w.now++;
+  assert.deepEqual(await health(env), { status: 'ok', problems: [] }, 'the update drops out at exactly 24 hours');
+});
+
 test('a mismatched subscription grant or a grant revoked during signing sends no callback', async t => {
   const w = await fixture(t), a = await w.subscribe('legacy');
   await w.queue('legacy', a.id, event('evt_mismatch'));

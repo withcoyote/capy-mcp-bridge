@@ -2,7 +2,7 @@
 // These checks supplement the upstream principal's project permissions. Unknown resource
 // shapes and organization-wide surfaces fail closed for a project-limited identity.
 import { capy } from './capy.mjs';
-import { projectAllowed } from './identities.mjs';
+import { filterProjectRows, projectAllowed } from './identities.mjs';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,190}$/;
 export class ProjectAccessError extends Error {
@@ -87,7 +87,7 @@ export async function filterCapyResult(env, operation, result) {
   const named = value => withheld.size ? { ...value, bridge_withheld: [...withheld] } : value;
   if (['projects.list', 'threads.list', 'issues.list', 'captains.list', 'captains.crew'].includes(operation)) {
     if (!data || !Array.isArray(data.items)) refuse('unverifiable_project_response');
-    let items = data.items.filter(row => row && projectAllowed(env, operation === 'projects.list' ? row.id : row.projectId));
+    let items = filterProjectRows(env, data.items, row => operation === 'projects.list' ? row?.id : row?.projectId);
     if (operation === 'issues.list') items = await issueRows(items, verified, withheld);
     // Preserve upstream pagination. A filtered page may be empty before the last page.
     return shaped(named({ ...data, items }));
@@ -96,7 +96,9 @@ export async function filterCapyResult(env, operation, result) {
     if (!data || !Array.isArray(data.items)) refuse('unverifiable_project_response');
     // The upstream total counts relations this profile may not see, so it is not forwarded.
     const items = [];
-    for (const row of data.items.filter(row => visibleIssue(env, row?.issue))) items.push({ ...row, issue: await issueRow(row.issue, verified, withheld) });
+    for (const row of filterProjectRows(env, data.items, row => issueProject(row?.issue))) {
+      items.push({ ...row, issue: await issueRow(row.issue, verified, withheld) });
+    }
     return shaped(named({ items }));
   }
   if (operation === 'issues.timeline') {
@@ -129,7 +131,7 @@ const ISSUE_DETAIL = new Set(['issues.get', 'issues.create', 'issues.update', 'i
 const LOOKUPS = 20, LOOKUP_MS = 5000;
 const shaped = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
 const record = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const visibleIssue = (env, issue) => record(issue) && validId(issue.projectId) && projectAllowed(env, issue.projectId);
+const issueProject = issue => record(issue) && validId(issue.projectId) ? issue.projectId : null;
 
 // A reference to another issue or thread names no project. It is kept only after this profile's
 // own key reads that resource and its project is permitted. Each answer may spend a fixed number
@@ -200,12 +202,12 @@ async function issueDetail(env, data, verified, withheld) {
   await issueActors(detail, verified, withheld);
   if ('openBlockerCount' in detail) { delete detail.openBlockerCount; withheld.add('openBlockerCount'); }
   if (data.parent != null) {
-    if (visibleIssue(env, data.parent)) detail.parent = await issueRow(data.parent, verified, withheld);
+    if (projectAllowed(env, issueProject(data.parent))) detail.parent = await issueRow(data.parent, verified, withheld);
     else { detail.parent = null; detail.parentId = null; withheld.add('parent'); }
   } else if (data.parentId != null && !await verified('issue', data.parentId)) { detail.parentId = null; withheld.add('parentId'); }
   if (data.subIssues != null) {
     if (!Array.isArray(data.subIssues)) refuse('unverifiable_project_response');
-    const visible = data.subIssues.filter(issue => visibleIssue(env, issue));
+    const visible = filterProjectRows(env, data.subIssues, issueProject);
     if (visible.length !== data.subIssues.length) withheld.add('subIssues');
     detail.subIssueCount = visible.length;
     detail.closedSubIssueCount = visible.filter(issue => issue.closedAt != null).length;

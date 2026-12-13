@@ -4,15 +4,17 @@
 
 Run `schema.sql` once on an empty D1 database. It is the complete schema for v0.1. Nothing else needs applying.
 
-## The other SQL files
+## Existing installations and retained SQL paths
 
-| File | For |
+| Files | Role |
 |---|---|
-| `migrations/0001-dot2.sql`, `migrations/0002-legacy-identities.sql`, `migrations/single-endpoint.json` | upgrading a database created by a private build that predates this release |
-| `identities-schema.sql`, `legacy-identities-schema.sql`, `oauth-hardening-schema.sql`, `chat-routing-schema.sql`, `crew-schema.sql`, `crew-events-schema.sql`, `work-feedback-schema.sql` | the same tables as fragments, used by those upgrades and by the tests |
-| `ownership-schema.sql`, `owned-creation-schema.sql`, `migrations/0002-ownership.sql`, `migrations/0003-owned-creation.sql`, `crew-connection-delegation-schema.sql` | features that are off and not part of v0.1; do not apply |
+| `migrations/0001-dot2.sql` | Historical upgrade for the pre-Dot 2 schema. Skip this if the database already has the Dot 2 changes. |
+| `migrations/single-endpoint.json` | Ordered upgrade for the specific Dot 2 starting state described in the plan. It selects `identities-schema.sql`, `migrations/0002-legacy-identities.sql`, `ownership-schema.sql`, `owned-creation-schema.sql` and `work-feedback-schema.sql`. |
+| `migrations/0002-ownership.sql`, `migrations/0003-owned-creation.sql` | Compatibility copies of the two root ownership and creation fragments. The plan selects the root paths. Never apply both copies. |
+| `legacy-identities-schema.sql`, `oauth-hardening-schema.sql`, `chat-routing-schema.sql`, `crew-schema.sql`, `crew-events-schema.sql` | Historical fragments kept for installations that may reference those names. They are outside the ordered plan. |
+| `crew-connection-delegation-schema.sql` | Optional feature outside v0.1. Leave it unapplied on a standard installation. |
 
-These files are kept because the tests prove the upgrade path with them. A new install ignores them.
+The [migration test](../tests/dot2-migration.test.mjs) applies the historical Dot 2 migration and the ordered plan to a synthetic database, checks retained records and compares table columns with a fresh install. [Legacy identity tests](../tests/legacy-identity-isolation.test.mjs) also check retained ciphertext. These checks cover specific upgrade sequences. They do not establish that every standalone fragment has been exercised or can be applied in arbitrary order.
 
 ## Upgrading an older database
 

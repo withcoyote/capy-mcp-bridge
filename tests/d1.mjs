@@ -11,13 +11,15 @@ export function database() {
     first: async () => db.prepare(sql).get(...values) ?? null,
     all: async () => ({ results: db.prepare(sql).all(...values) }),
     run: async () => { const r = db.prepare(sql).run(...values); return { meta: { changes: Number(r.changes) } }; },
-    now: () => db.prepare(sql).run(...values),
+    now: () => /^\s*SELECT\b/i.test(sql)
+      ? { results: db.prepare(sql).all(...values), meta: { changes: 0 } }
+      : { results: [], meta: { changes: Number(db.prepare(sql).run(...values).changes) } },
   });
   // D1 runs a batch as one transaction; nothing else can run between its statements. It returns one result per statement.
   const batch = async statements => {
     db.exec('BEGIN');
     try {
-      const results = statements.map(s => ({ meta: { changes: Number(s.now().changes) } }));
+      const results = statements.map(s => s.now());
       db.exec('COMMIT');
       return results;
     } catch (e) { db.exec('ROLLBACK'); throw e; }

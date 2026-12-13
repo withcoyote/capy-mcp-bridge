@@ -1,27 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { environment } from './d1.mjs';
-import { call, tokens } from './helpers.mjs';
-
-const SESSION = 'openai/session';
-const metadata = session => ({
-  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-  'io.modelcontextprotocol/clientCapabilities': {},
-  'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
-  ...(session === undefined ? {} : { [SESSION]: session }),
-});
+import { rpc, tokens } from './helpers.mjs';
 
 async function invoke(env, access, session, name, args = {}) {
-  const response = await call(env, '/mcp', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-      Authorization: 'Bearer ' + access, 'mcp-protocol-version': '2026-07-28',
-      'mcp-method': 'tools/call', 'mcp-name': name },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name, arguments: args, _meta: metadata(session) } }),
-  });
-  assert.equal(response.status, 200);
-  const body = await response.json();
+  const { status, body } = await rpc(env, access, 'tools/call', { name, arguments: args }, { 'openai/session': session });
+  assert.equal(status, 200);
   assert.ok(body.result, JSON.stringify(body.error));
   return body.result;
 }

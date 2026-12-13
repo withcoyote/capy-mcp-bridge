@@ -6,10 +6,13 @@
   "engines": { "node": ">=22.13.0" },
   "scripts": {
     "contract": "node tools/contract/generate.mjs",
+    "manifest": "node tools/manifest.mjs --write",
+    "verify": "node tools/manifest.mjs && npm test && npm run build",
     "pretest": "node tools/contract/generate.mjs --verify",
     "pretest:serial": "node tools/contract/generate.mjs --verify",
-    "test": "node --test --test-concurrency=4 tests/*.test.mjs",
-    "test:serial": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "test": "node --test --test-concurrency=4 tests/*.test.mjs tools/contract-audit/*.test.mjs",
+    "test:serial": "node --test --test-concurrency=1 tests/*.test.mjs tools/contract-audit/*.test.mjs",
+    "test:audit": "node --test tools/contract-audit/*.test.mjs",
     "build": "node build.mjs"
   },
   "dependencies": {

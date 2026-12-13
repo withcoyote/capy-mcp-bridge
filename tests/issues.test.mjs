@@ -5,6 +5,7 @@ import { environment } from './d1.mjs';
 import { CALLBACK, fakeCapy, rpc, SECRET, tokens } from './helpers.mjs';
 import { tick } from '../src/events.mjs';
 import { definition } from '../src/issues.mjs';
+import { canonical, sha256hex } from '../src/crypto.mjs';
 
 const AGENT = 'user_agent', PERSON = 'user_person', TAG = '<@user_agent>';
 const user = id => ({ kind: 'user', id, code: null });
@@ -80,6 +81,9 @@ test('a tag in a new comment wakes the task once, naming the issue, the comment 
   assert.match(wake.eventId, /^evt_[0-9a-f]{64}$/);
   assert.deepEqual([wake.name, wake.data.target, wake.data.projectId, wake.data.issueId, wake.data.issueCode], ['capy.issue.activity', 'kiwi', 'project_1', 'issue_1', 'TST-1']);
   const [change] = wake.data.changes;
+  assert.equal(change.sourceFingerprint, await sha256hex(canonical(w.capy.comments['TST-1'][0])));
+  const tracked = JSON.parse(w.env.DB.raw.prepare('SELECT comments FROM issues').get().comments);
+  assert.equal(tracked.icm_1, change.sourceFingerprint.slice(0, 16));
   assert.deepEqual([change.name, change.sourceKind, change.sourceId, change.actor, change.occurredAt, change.timestampBasis, change.evidence],
     ['capy.issue.mentioned', 'comment', 'icm_1', { kind: 'user', id: PERSON }, written, 'source', 'comment_tags_agent']);
   assert.equal(JSON.stringify(wake).includes('please reply'), false, 'the comment text is not sent, only where to find it');
@@ -357,6 +361,23 @@ test('an issue the agent is no longer on is forgotten, and coming back to it cou
   w.touch('TST-1');
   await w.run();
   assert.deepEqual(w.changes(), [['TST-1', 'capy.issue.assigned', 'timeline', 'itl_1', PERSON]]);
+});
+
+test('a repeated listing cursor stops before a partial issue list can replace known watches', async t => {
+  const w = await watching(t);
+  w.capy.issues = [mine(1)];
+  await w.subscribe();
+  await w.run();
+  w.capy.calls.length = 0;
+  w.capy.fail = () => Response.json({ items: [mine(2)], cursor: 'stuck' });
+  await w.run();
+  assert.equal(w.capy.calls.length, 2);
+  assert.equal((await w.status()).last_scan.result, 'scan_incomplete');
+  assert.deepEqual(w.env.DB.raw.prepare('SELECT id FROM issues').all().map(row => row.id), ['issue_1']);
+  w.capy.fail = null;
+  await w.run();
+  assert.equal((await w.status()).last_scan.result, 'ok');
+  assert.equal(w.wakes().length, 0);
 });
 
 test('a listing longer than the bridge will page through stops the scan with a named reason', async t => {

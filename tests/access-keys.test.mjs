@@ -133,10 +133,16 @@ const team = () => 'https://interleaved-' + ++teams + '.cloudflareaccess.com';
 // Every fetch waits until the test answers it, in the order the test chooses.
 function access(t) {
   const waiting = [];
-  t.mock.method(globalThis, 'fetch', url => new Promise(resolve => waiting.push({ team: new URL(String(url)).origin, resolve })));
-  // Signing and key import run off the main thread, so a request needs real time, not one turn, to reach its fetch.
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40));
-  return { waiting, settle, async answer(index, response) { waiting[index].resolve(response); await settle(); } };
+  let started = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', url => new Promise(resolve => {
+    waiting.push({ team: new URL(String(url)).origin, resolve });
+    started.resolve();
+  }));
+  return {
+    waiting,
+    async nextFetch() { await started.promise; started = Promise.withResolvers(); },
+    answer(index, response) { waiting[index].resolve(response); },
+  };
 }
 const keyResponse = (...list) => Response.json({ keys: list });
 const refused = () => Response.json({ keys: [] }, { status: 503 });
@@ -145,29 +151,28 @@ test('a request whose own team delivers no key is not answered with another team
   const a = team(), b = team(), net = access(t);
   // The token names team A as issuer but is signed with team B's key, under a key id team B publishes.
   const forged = owner(a, otherTeamKey, 'kid-1', START);
-  await net.settle();
+  await net.nextFetch();
   const honest = owner(b, otherTeamKey, 'kid-1', START + 1);
-  await net.settle();
+  await net.nextFetch();
   assert.deepEqual(net.waiting.map(call => call.team), [a, b]);
-  await net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
+  net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
   assert.equal(await honest, true);
-  await net.answer(0, refused());
+  net.answer(0, refused());
   assert.equal(await forged, false);
 });
 
 test('a request is checked against the keys its own team delivered, whatever another team published meanwhile', async t => {
   const a = team(), b = team(), net = access(t);
   const first = owner(a, firstKey, 'kid-1', START);
-  await net.settle();
+  await net.nextFetch();
   const second = owner(b, otherTeamKey, 'kid-1', START + 1);
-  await net.settle();
-  await net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
+  await net.nextFetch();
+  net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
   assert.equal(await second, true);
-  await net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
+  net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
   assert.equal(await first, true, 'team A\'s owner, under team A\'s key');
   // And team B's keys, still held, are not replaced by team A's late answer.
   const again = owner(b, otherTeamKey, 'kid-1', START + 2);
-  await net.settle();
   assert.equal(await again, true);
   assert.equal(net.waiting.length, 2, 'no further fetch');
 });
@@ -175,23 +180,22 @@ test('a request is checked against the keys its own team delivered, whatever ano
 test('a slow answer that arrives after a newer one of the same team does not replace the newer keys', async t => {
   const a = team(), b = team(), net = access(t);
   const slow = owner(a, firstKey, 'kid-1', START);
-  await net.settle();
+  await net.nextFetch();
   // Another team is configured in between, so team A starts again with nothing held.
   const elsewhere = owner(b, otherTeamKey, 'kid-1', START + 1);
-  await net.settle();
-  await net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
+  await net.nextFetch();
+  net.answer(1, keyResponse(await publish(otherTeamKey, 'kid-1')));
   assert.equal(await elsewhere, true);
   // Team A has rotated: the newer answer carries only the second key.
   const newer = owner(a, secondKey, 'kid-2', START + MINUTE);
-  await net.settle();
+  await net.nextFetch();
   assert.equal(net.waiting.length, 3);
-  await net.answer(2, keyResponse(await publish(secondKey, 'kid-2')));
+  net.answer(2, keyResponse(await publish(secondKey, 'kid-2')));
   assert.equal(await newer, true);
   // Now the first, slow answer lands with the key that has since been withdrawn.
-  await net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
+  net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
   assert.equal(await slow, false, 'the withdrawn key is not accepted on the strength of the stale answer');
   const after = owner(a, secondKey, 'kid-2', START + MINUTE + 1);
-  await net.settle();
   assert.equal(await after, true, 'the newer keys are still the ones held');
   assert.equal(net.waiting.length, 3, 'and no fetch was needed');
   // The ten minutes run from the newer fetch, not from the slow one.
@@ -201,28 +205,28 @@ test('a slow answer that arrives after a newer one of the same team does not rep
 test('requests of one team that need the keys at the same time each fetch for themselves, and the newest answer wins', async t => {
   const a = team(), net = access(t);
   const first = owner(a, firstKey, 'kid-1', START);
-  await net.settle();
+  await net.nextFetch();
   const second = owner(a, secondKey, 'kid-2', START + 9);
-  await net.settle();
+  await net.nextFetch();
   assert.equal(net.waiting.length, 2, 'no request waits on a fetch another request started');
   // The later request is answered first, with the rotated key; the earlier one then gets the old key.
-  await net.answer(1, keyResponse(await publish(secondKey, 'kid-2')));
+  net.answer(1, keyResponse(await publish(secondKey, 'kid-2')));
   assert.equal(await second, true);
-  await net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
+  net.answer(0, keyResponse(await publish(firstKey, 'kid-1')));
   assert.equal(await first, false, 'checked against the newer keys of its team');
   const after = owner(a, secondKey, 'kid-2', START + 10);
-  await net.settle();
   assert.equal(await after, true);
   assert.equal(net.waiting.length, 2, 'the newest keys are the ones held');
 });
 
 test('a request whose fetch never answers does not hold up another request of the same team', async t => {
   const a = team(), net = access(t);
-  owner(a, firstKey, 'kid-1', START);
-  await net.settle();
+  const first = owner(a, firstKey, 'kid-1', START);
+  await net.nextFetch();
   const second = owner(a, firstKey, 'kid-1', START + 1);
-  await net.settle();
-  await net.answer(1, keyResponse(await publish(firstKey, 'kid-1')));
+  await net.nextFetch();
+  net.answer(1, keyResponse(await publish(firstKey, 'kid-1')));
   assert.equal(await second, true);
-  net.waiting[0].resolve(new Response(null, { status: 503 }));
+  net.answer(0, refused());
+  assert.equal(await first, false);
 });

@@ -161,10 +161,8 @@ const finalGuard = `SELECT MIN(s.expires_at, w.expires_at, d.lease_expires_at, n
       AND sender.revoked_at IS NULL AND sender.expires_at > ? AND n.id = 'evt_' || j.id || '_available_' || j.attempts)
       OR (n.kind = 'task_result' AND j.state IN ('completed','failed','cancelled','expired') AND j.requester_worker_id = w.id))`;
 
-export async function deliverCrew(env, clock = () => Date.now()) {
-  if (!enabled(env) || !identityEnabled(env) || clientProfile(['https://chatgpt.com/connector_platform_oauth_redirect'], env) !== 'chatgpt') return 0;
-  const now = clock();
-  await env.DB.batch([
+function prepareCrewDeliveries(env, now) {
+  return env.DB.batch([
     statement(env, 'DELETE FROM crew_subscriptions WHERE expires_at <= ? OR NOT EXISTS (SELECT 1 FROM crew_workers w WHERE w.id = crew_subscriptions.worker_id AND w.revoked_at IS NULL AND w.expires_at > ?) OR NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = crew_subscriptions.grant_id AND t.expires_at > ?)', now, now, now),
     statement(env, "UPDATE crew_deliveries SET state = 'pending', lease = NULL WHERE state = 'sending' AND lease_expires_at <= ?", now),
     // A lapsed subscription may renew with the same ID. Hold its pending work without sending or
@@ -177,6 +175,11 @@ export async function deliverCrew(env, clock = () => Date.now()) {
       AND NOT EXISTS (SELECT 1 FROM crew_deliveries d WHERE d.notification_id = n.id AND d.sub_id = s.id)
       ORDER BY n.created_at, n.id LIMIT 64`, now, now, now, now, now - DAY),
   ]);
+}
+
+export async function deliverCrew(env, clock = () => Date.now(), maintenance = {}) {
+  if (!enabled(env) || !identityEnabled(env) || clientProfile(['https://chatgpt.com/connector_platform_oauth_redirect'], env) !== 'chatgpt') return 0;
+  await (maintenance.crewDeliveries ??= prepareCrewDeliveries(env, clock()));
   const due = (await statement(env, "SELECT notification_id, sub_id FROM crew_deliveries WHERE state = 'pending' AND next_at <= ? AND EXISTS (SELECT 1 FROM crew_subscriptions s JOIN oauth_grant_identities gi ON gi.grant_id = s.grant_id WHERE s.id = crew_deliveries.sub_id AND s.expires_at > ? AND gi.identity_id = ?) ORDER BY created_at, notification_id LIMIT 20", clock(), clock(), identityId(env)).all()).results;
   let sent = 0;
   for (const item of due) {
@@ -233,12 +236,16 @@ export async function deliverCrew(env, clock = () => Date.now()) {
   return sent;
 }
 
-export async function tickCrew(env, now = Date.now()) {
-  if (!enabled(env)) return;
-  const started = Date.now(), clock = () => now + Date.now() - started;
+async function cleanupCrew(env, clock) {
   await maintainCrew(env, clock());
   // Conversation correlation is optional; its storage must never block an existing task delivery.
   try { await cleanupChatRoutes(env, clock()); }
   catch { console.error(JSON.stringify({ event: 'chat_route_cleanup_failed' })); }
-  await deliverCrew(env, clock);
+}
+
+export async function tickCrew(env, now = Date.now(), maintenance = {}) {
+  if (!enabled(env)) return;
+  const started = Date.now(), clock = () => now + Date.now() - started;
+  await (maintenance.crew ??= cleanupCrew(env, clock));
+  await deliverCrew(env, clock, maintenance);
 }

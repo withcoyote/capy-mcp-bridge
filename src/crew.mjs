@@ -45,6 +45,7 @@ const id = value => string(value, 5, 100, /^[A-Za-z0-9_-]+$/);
 const capability = value => string(value, 43, 43, /^[A-Za-z0-9_-]+$/);
 const iso = value => value == null ? null : new Date(value).toISOString();
 function workerView(row) { return { worker_id: row.id, name: row.name, role: row.role, expires_at: iso(row.expires_at), revoked: row.revoked_at != null }; }
+export const JOB_SUMMARY_COLUMNS = 'id, requester_worker_id, target_worker_id, state, attempts, created_at, expires_at, lease_until, terminal_reason';
 function jobView(row, contents = false) {
   return { job_id: row.id, requester_worker_id: row.requester_worker_id, target_worker_id: row.target_worker_id, state: row.state,
     attempts: row.attempts, created_at: iso(row.created_at), expires_at: iso(row.expires_at), lease_expires_at: iso(row.lease_until),
@@ -144,7 +145,7 @@ export async function enqueueCrewJob(env, grant, args, now) {
 export async function listCrewJobs(env, grant, args, now) {
   await authenticateCrewWorker(env, grant, args.worker_id, args.worker_token, now);
   const limit = seconds(args.limit, 25, 1, 50), hash = await sha256hex(args.worker_token), time = nowAt(now);
-  const rows = await stmt(env, `SELECT * FROM crew_jobs WHERE grant_id = ? AND (requester_worker_id = ? OR target_worker_id = ?)
+  const rows = await stmt(env, `SELECT ${JOB_SUMMARY_COLUMNS} FROM crew_jobs WHERE grant_id = ? AND (requester_worker_id = ? OR target_worker_id = ?)
     AND ${workerLive} AND ${grantLive} ORDER BY created_at DESC, id DESC LIMIT ?`, grant, args.worker_id, args.worker_id,
   args.worker_id, grant, hash, time, grant, time, limit).all();
   return { jobs: rows.results.map(row => jobView(row)) };
