@@ -142,26 +142,29 @@ export async function unsubscribeCrew(env, grant, params) {
   return {};
 }
 
-// This query is also the final authorization check after decrypting and signing. Time, subscription
-// revision, OAuth grant, worker enrollment, job state and delivery lease must all still agree.
-const finalGuard = `SELECT MIN(s.expires_at, w.expires_at, d.lease_expires_at, n.created_at + ${DAY},
-    (SELECT MAX(t.expires_at) FROM oauth_tokens t WHERE t.grant_id = s.grant_id),
-    CASE WHEN n.kind = 'task_available' THEN MIN(j.expires_at, sender.expires_at) ELSE n.created_at + ${DAY} END) AS valid_until
-  FROM crew_deliveries d JOIN crew_subscriptions s ON s.id = d.sub_id
+// Test the same recipient and task before limiting the queue and again after signing.
+const recipientRows = `FROM crew_deliveries d JOIN crew_subscriptions s ON s.id = d.sub_id
   JOIN crew_notifications n ON n.id = d.notification_id
   JOIN crew_workers w ON w.id = s.worker_id AND w.grant_id = s.grant_id
   JOIN crew_jobs j ON j.id = n.job_id AND j.grant_id = s.grant_id
-  LEFT JOIN crew_workers sender ON sender.id = j.requester_worker_id AND sender.grant_id = j.grant_id
-  WHERE d.notification_id = ? AND d.sub_id = ? AND d.state = 'sending' AND d.lease = ? AND d.lease_expires_at > ?
-    AND s.revision = ? AND s.expires_at > ? AND w.expires_at > ? AND w.revoked_at IS NULL
+  LEFT JOIN crew_workers sender ON sender.id = j.requester_worker_id AND sender.grant_id = j.grant_id`;
+const liveTask = `s.expires_at > ? AND w.expires_at > ? AND w.revoked_at IS NULL
     AND n.grant_id = s.grant_id AND n.worker_id = s.worker_id AND n.created_at > ?
     AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = s.grant_id AND t.expires_at > ?)
     AND EXISTS (SELECT 1 FROM oauth_grant_identities gi WHERE gi.grant_id = s.grant_id AND gi.identity_id = ?)
     AND ((n.kind = 'task_available' AND j.state = 'queued' AND j.target_worker_id = w.id AND j.expires_at > ?
       AND sender.revoked_at IS NULL AND sender.expires_at > ? AND n.id = 'evt_' || j.id || '_available_' || j.attempts)
       OR (n.kind = 'task_result' AND j.state IN ('completed','failed','cancelled','expired') AND j.requester_worker_id = w.id))`;
+const taskValues = (env, at) => [at, at, at - DAY, at, identityId(env), at, at];
+const finalGuard = `SELECT MIN(s.expires_at, w.expires_at, d.lease_expires_at, n.created_at + ${DAY},
+    (SELECT MAX(t.expires_at) FROM oauth_tokens t WHERE t.grant_id = s.grant_id),
+    CASE WHEN n.kind = 'task_available' THEN MIN(j.expires_at, sender.expires_at)
+      ELSE j.terminal_at + ${CREW_LIMITS.retentionMs} END) AS valid_until
+  ${recipientRows}
+  WHERE d.notification_id = ? AND d.sub_id = ? AND d.state = 'sending' AND d.lease = ? AND d.lease_expires_at > ?
+    AND s.revision = ? AND ${liveTask}`;
 
-function prepareCrewDeliveries(env, now) {
+async function prepareCrewDeliveries(env, now) {
   return env.DB.batch([
     statement(env, 'DELETE FROM crew_subscriptions WHERE expires_at <= ? OR NOT EXISTS (SELECT 1 FROM crew_workers w WHERE w.id = crew_subscriptions.worker_id AND w.revoked_at IS NULL AND w.expires_at > ?) OR NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = crew_subscriptions.grant_id AND t.expires_at > ?)', now, now, now),
     statement(env, "UPDATE crew_deliveries SET state = 'pending', lease = NULL WHERE state = 'sending' AND lease_expires_at <= ?", now),
@@ -179,8 +182,18 @@ function prepareCrewDeliveries(env, now) {
 
 export async function deliverCrew(env, clock = () => Date.now(), maintenance = {}) {
   if (!enabled(env) || !identityEnabled(env) || clientProfile(['https://chatgpt.com/connector_platform_oauth_redirect'], env) !== 'chatgpt') return 0;
-  await (maintenance.crewDeliveries ??= prepareCrewDeliveries(env, clock()));
-  const due = (await statement(env, "SELECT notification_id, sub_id FROM crew_deliveries WHERE state = 'pending' AND next_at <= ? AND EXISTS (SELECT 1 FROM crew_subscriptions s JOIN oauth_grant_identities gi ON gi.grant_id = s.grant_id WHERE s.id = crew_deliveries.sub_id AND s.expires_at > ? AND gi.identity_id = ?) ORDER BY created_at, notification_id LIMIT 20", clock(), clock(), identityId(env)).all()).results;
+  // A failed batch may already have committed its 64 inserts. Share the outcome once
+  // and let each profile claim eligible pending rows even if maintenance failed.
+  await (maintenance.crewDeliveries ??= prepareCrewDeliveries(env, clock())
+    .catch(() => console.error(JSON.stringify({ event: 'crew_delivery_maintenance_failed' }))));
+  const now = clock();
+  const due = (await statement(env, `SELECT d.notification_id, d.sub_id ${recipientRows}
+    WHERE d.state = 'pending' AND d.next_at <= ? AND d.created_at > ? AND ${liveTask}
+      AND (n.kind = 'task_available' OR j.terminal_at > ?)
+      AND d.sub_id NOT IN (SELECT sub_id FROM crew_deliveries WHERE last_attempt_at > ?
+        GROUP BY sub_id HAVING SUM(attempts) >= 24)
+    ORDER BY d.created_at, d.notification_id LIMIT 20`,
+  now, now - DAY, ...taskValues(env, now), now - CREW_LIMITS.retentionMs, now - HOUR).all()).results;
   let sent = 0;
   for (const item of due) {
     const lease = randomToken(18), at = clock();
@@ -205,8 +218,8 @@ export async function deliverCrew(env, clock = () => Date.now(), maintenance = {
           WHERE notification_id = ? AND sub_id = ? AND state = 'sending' AND lease = ? AND (SELECT valid_until FROM eligible) > ?
             AND (SELECT COALESCE(SUM(other.attempts), 0) FROM crew_deliveries other WHERE other.sub_id = crew_deliveries.sub_id AND other.last_attempt_at > ?) < 24
           RETURNING attempts, (SELECT valid_until FROM eligible) AS valid_until`,
-        item.notification_id, item.sub_id, lease, checkedAt, snapshot.revision, checkedAt, checkedAt, checkedAt - DAY,
-        checkedAt, identityId(env), checkedAt, checkedAt, checkedAt, lease, item.notification_id, item.sub_id, lease, checkedAt, checkedAt - HOUR).first();
+        item.notification_id, item.sub_id, lease, checkedAt, snapshot.revision, ...taskValues(env, checkedAt),
+        checkedAt, lease, item.notification_id, item.sub_id, lease, checkedAt, checkedAt - HOUR).first();
         registeredAttempt = Boolean(authorized);
         if (authorized) attempts = authorized.attempts;
         // No awaited crypto or other operation between the final expiry check and starting fetch.
@@ -237,7 +250,8 @@ export async function deliverCrew(env, clock = () => Date.now(), maintenance = {
 }
 
 async function cleanupCrew(env, clock) {
-  await maintainCrew(env, clock());
+  try { await maintainCrew(env, clock()); }
+  catch { console.error(JSON.stringify({ event: 'crew_maintenance_failed' })); }
   // Conversation correlation is optional; its storage must never block an existing task delivery.
   try { await cleanupChatRoutes(env, clock()); }
   catch { console.error(JSON.stringify({ event: 'chat_route_cleanup_failed' })); }

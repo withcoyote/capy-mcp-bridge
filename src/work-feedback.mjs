@@ -102,18 +102,21 @@ async function scanOne(env, owner, deadline) {
   }
 }
 
-const finalGuard = `SELECT MIN(s.expires_at,w.expires_at,d.lease_until,n.created_at+${DAY},
-    (SELECT MAX(t.expires_at) FROM oauth_tokens t WHERE t.grant_id=n.grant_id)) AS valid_until
-  FROM work_feedback_deliveries d JOIN work_feedback_notifications n ON n.id=d.notification_id
+// Filter before the per-profile limit, then recheck the same recipient after signing.
+const recipientRows = `FROM work_feedback_deliveries d JOIN work_feedback_notifications n ON n.id=d.notification_id
   JOIN crew_subscriptions s ON s.id=d.sub_id AND s.grant_id=n.grant_id AND s.worker_id=n.worker_id
   JOIN crew_workers w ON w.id=n.worker_id AND w.grant_id=n.grant_id
   JOIN oauth_grant_identities gi ON gi.grant_id=n.grant_id AND gi.identity_id=n.identity_id
   JOIN ownership_resources r ON r.namespace=n.namespace AND r.resource_kind=n.resource_kind AND r.resource_id=n.resource_id
     AND r.epoch=n.epoch AND r.owner_identity_id=n.identity_id AND r.owner_grant_id=n.grant_id AND r.owner_worker_id=n.worker_id
-  WHERE n.id=? AND s.id=? AND n.identity_id=? AND n.namespace=? AND n.project_id=r.project_id AND n.created_at>?
-    AND d.state='sending' AND d.lease=? AND d.lease_until>? AND s.revision=? AND s.expires_at>?
-    AND w.revoked_at IS NULL AND w.expires_at>?
+    AND n.project_id=r.project_id`;
+const liveRecipient = `s.expires_at>? AND w.revoked_at IS NULL AND w.expires_at>?
     AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id=n.grant_id AND t.expires_at>?)`;
+const finalGuard = `SELECT MIN(s.expires_at,w.expires_at,d.lease_until,n.created_at+${DAY},
+    (SELECT MAX(t.expires_at) FROM oauth_tokens t WHERE t.grant_id=n.grant_id)) AS valid_until
+  ${recipientRows}
+  WHERE n.id=? AND s.id=? AND n.identity_id=? AND n.namespace=? AND n.created_at>?
+    AND d.state='sending' AND d.lease=? AND d.lease_until>? AND s.revision=? AND ${liveRecipient}`;
 
 function callbackAllowed(env, value) {
   try {
@@ -123,7 +126,7 @@ function callbackAllowed(env, value) {
   } catch { return false; }
 }
 
-function cleanupFeedback(env, now) {
+async function cleanupFeedback(env, now) {
   return env.DB.batch([
     sql(env, "DELETE FROM work_feedback_notifications WHERE created_at<=?", now - DAY),
     sql(env, "DELETE FROM work_feedback_deliveries WHERE created_at<=?", now - DAY),
@@ -133,7 +136,8 @@ function cleanupFeedback(env, now) {
 
 export async function deliverWorkFeedback(env, maintenance = {}) {
   if (!enabled(env)) return 0;
-  await (maintenance.feedback ??= cleanupFeedback(env, Date.now()));
+  await (maintenance.feedback ??= cleanupFeedback(env, Date.now())
+    .catch(() => console.error(JSON.stringify({ event: 'feedback_cleanup_failed' }))));
   const now = Date.now(), identity = identityId(env);
   // The backfill budget belongs to this identity and namespace.
   const [, { results: due }] = await env.DB.batch([
@@ -142,9 +146,13 @@ export async function deliverWorkFeedback(env, maintenance = {}) {
         ON s.worker_id=n.worker_id AND s.grant_id=n.grant_id WHERE n.identity_id=? AND n.namespace=? AND s.expires_at>? AND n.created_at>?
         AND NOT EXISTS (SELECT 1 FROM work_feedback_deliveries d WHERE d.notification_id=n.id AND d.sub_id=s.id)
       ORDER BY n.created_at LIMIT 64`, now, now, now, identity, env.OWNERSHIP_NAMESPACE, now, now - DAY),
-    sql(env, `SELECT d.notification_id,d.sub_id FROM work_feedback_deliveries d
-      JOIN work_feedback_notifications n ON n.id=d.notification_id
-      WHERE d.state='pending' AND d.next_at<=? AND n.identity_id=? AND n.namespace=? ORDER BY d.created_at LIMIT 12`, now, identity, env.OWNERSHIP_NAMESPACE),
+    sql(env, `SELECT d.notification_id,d.sub_id ${recipientRows}
+      WHERE d.state='pending' AND d.next_at<=? AND d.created_at>? AND n.created_at>?
+        AND n.identity_id=? AND n.namespace=? AND ${liveRecipient}
+        AND d.sub_id NOT IN (SELECT sub_id FROM work_feedback_deliveries WHERE last_attempt_at>?
+          GROUP BY sub_id HAVING SUM(attempts)>=24)
+      ORDER BY d.created_at LIMIT 12`,
+    now, now - DAY, now - DAY, identity, env.OWNERSHIP_NAMESPACE, now, now, now, now - HOUR),
   ]);
   let sent = 0;
   for (const item of due) {

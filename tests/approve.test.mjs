@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { environment } from './d1.mjs';
-import { call, challengeFor, continueSignIn, ORIGIN, registerClient, signIn } from './helpers.mjs';
+import { environment, setDatabaseClock } from './d1.mjs';
+import { bodyOnRead, call, challengeFor, continueSignIn, ORIGIN, registerClient, signIn } from './helpers.mjs';
 
 const TEAM = 'https://team.cloudflareaccess.com', AUD = 'a'.repeat(64), OWNER = 'owner@example.com';
 const keyPair = () => crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
@@ -154,6 +154,39 @@ test('a wrong, expired or already used code approves nothing', async t => {
   assert.match(await (await confirmed(env, again.pairing)).text(), /Approved/);
   assert.match(await (await confirmed(env, again.pairing)).text(), /No connection is waiting/);
 });
+
+test('an owner login expiring while the pairing code arrives cannot view the sign-in', async t => {
+  let now = Math.ceil(Date.now() / 1000) * 1000;
+  t.mock.method(Date, 'now', () => now);
+  const env = bridge(t), s = await signIn(env), jwt = await token({ exp: now / 1000 + 1 });
+  const response = await call(env, '/approve', { method: 'POST', headers: headers(jwt, ORIGIN),
+    ...bodyOnRead('code=' + s.pairing, () => { now += 1000; }) });
+  assert.equal(response.status, 403);
+  assert.equal((await response.text()).includes(s.clientId), false);
+});
+
+for (const what of ['owner login', 'pairing code']) for (const during of ['body read', 'approval write']) {
+  test('confirmation cannot outlive the ' + what + ' during the ' + during, async t => {
+    let now = Math.ceil(Date.now() / 1000) * 1000;
+    t.mock.method(Date, 'now', () => now);
+    const env = bridge(t), s = await signIn(env);
+    setDatabaseClock(env.DB, () => now);
+    const review = await submit(env, await token(), s.pairing);
+    const confirm = confirmValue(await review.text());
+    assert.equal(confirm, s.request);
+    if (what === 'pairing code') now += 599_000;
+    const jwt = await token({ exp: now / 1000 + (what === 'owner login' ? 1 : 300) });
+    const batch = env.DB.batch;
+    if (during === 'approval write') env.DB.batch = list => { now += 1000; return batch(list); };
+    const form = new URLSearchParams({ code: s.pairing, identity_id: 'legacy', confirm });
+    const response = await call(env, '/approve', { method: 'POST', headers: headers(jwt, ORIGIN),
+      ...bodyOnRead(form.toString(), () => { if (during === 'body read') now += 1000; }) });
+    assert.doesNotMatch(await response.text(), /<h1>Approved<\/h1>/);
+    assert.equal(approved(env), 0);
+    assert.equal(env.DB.raw.prepare('SELECT count(*) n FROM oauth_grant_identities').get().n, 0);
+    assert.equal((await continueSignIn(env, s)).headers.get('Location'), null);
+  });
+}
 
 test('without the Access settings the page refuses everyone and the waiting page does not point to it', async t => {
   const env = { ...bridge(t), ACCESS_AUD: undefined }, s = await signIn(env);

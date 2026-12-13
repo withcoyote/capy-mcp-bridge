@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { connection, fakeIdentityCapy, identityEnvironment, HARBOR } from './identity-fixtures.mjs';
-import { subscribeCrew, unsubscribeCrew, CREW_EVENT } from '../src/crew-events.mjs';
+import { subscribeCrew, unsubscribeCrew, tickCrew, deliverCrew, CREW_EVENT } from '../src/crew-events.mjs';
+import { enqueueCrewJob } from '../src/crew.mjs';
 import { deliverWorkFeedback, tickWorkFeedback } from '../src/work-feedback.mjs';
 import { SECRET, expectedSignature } from './helpers.mjs';
 import { position } from '../src/threads.mjs';
@@ -50,7 +51,15 @@ test('ordinary Capy feedback reaches only its exact owner, is signed, and never 
   assert.equal(f.callbacks.filter(x => x.body.name === CREW_EVENT).length, 1);
 });
 
-test('one schedule shares the crew backfill limit and delivers tasks and feedback to separate profiles', async t => {
+async function schedule(env) {
+  const waits = [];
+  await worker.scheduled({}, env, { waitUntil: promise => waits.push(promise) });
+  await Promise.all(waits);
+  return env.DB.raw.prepare('SELECT count(*) AS n FROM crew_deliveries').get().n;
+}
+
+for (const lostAck of [false, true]) test('one schedule shares the crew backfill limit across profiles' +
+  (lostAck ? ' after a lost commit acknowledgement' : ''), async t => {
   const { env, f, a } = await setup(t);
   const kiwi = await connection(env, 'kiwi_crew'), lead = await kiwi.worker('Lead'), peer = await kiwi.worker('Peer');
   await subscribe(kiwi, lead, 'lead');
@@ -60,13 +69,18 @@ test('one schedule shares the crew backfill limit and delivers tasks and feedbac
     (id,grant_id,requester_worker_id,target_worker_id,request_key,request_hash,prompt,state,created_at,expires_at,updated_at,terminal_at)
     VALUES (?,?,?,?,?,'hash','task','completed',?,?,?,?)`);
   for (let i = 0; i < 65; i++) insert.run('job_' + i, kiwi.grant, lead.worker_id, peer.worker_id, 'key_' + i, now, now + 60_000, now, now);
-  const run = async () => {
-    const waits = [];
-    await worker.scheduled({}, env, { waitUntil: promise => waits.push(promise) });
-    await Promise.all(waits);
-    return db.prepare('SELECT count(*) AS n FROM crew_deliveries').get().n;
-  };
-  assert.equal(await run(), 64);
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(JSON.parse(line)));
+  if (lostAck) {
+    const { batch } = env.DB;
+    t.mock.method(env.DB, 'batch', async statements => {
+      const results = await batch(statements);
+      if (results.some(r => r.meta.changes === 64)) throw new Error('lost acknowledgement');
+      return results;
+    });
+  }
+  assert.equal(await schedule(env), 64);
+  assert.deepEqual(errors, lostAck ? [{ event: 'crew_delivery_maintenance_failed' }] : []);
   assert.deepEqual(db.prepare("SELECT identity_id FROM state WHERE key='last_tick' ORDER BY identity_id").all().map(row => row.identity_id),
     ['kiwi_crew', 'legacy', 'tundra_crew']);
   const sent = f.callbacks.filter(c => c.body.name === CREW_EVENT);
@@ -74,7 +88,147 @@ test('one schedule shares the crew backfill limit and delivers tasks and feedbac
   const results = sent.filter(c => c.body.data.kind === 'task_result');
   assert.equal(results.length, 20);
   assert.ok(results.every(c => c.body.data.worker_id === lead.worker_id && c.url.endsWith('/lead')));
-  assert.equal(await run(), 65);
+  assert.equal(await schedule(env), 65);
+  const ids = f.callbacks.filter(c => c.body.name === CREW_EVENT).map(c => c.body.eventId);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+const DAY = 86_400_000;
+function pendingResult({ env, conn, a, b, sa }, key, terminal, notified = terminal, queued = notified) {
+  const db = env.DB.raw, job = 'job_' + key, event = 'evt_' + job + '_result';
+  db.prepare(`INSERT INTO crew_jobs
+    (id,grant_id,requester_worker_id,target_worker_id,request_key,request_hash,prompt,state,created_at,expires_at,updated_at,terminal_at)
+    VALUES (?,?,?,?,?,'hash','task','completed',?,?,?,?)`)
+    .run(job, conn.grant, a.worker_id, b.worker_id, key, terminal - 100, terminal + 60_000, terminal, terminal);
+  db.prepare("INSERT INTO crew_notifications VALUES (?,?,?,?,'task_result',?)").run(event, conn.grant, a.worker_id, job, notified);
+  db.prepare(`INSERT INTO crew_deliveries (notification_id,sub_id,state,next_at,created_at,updated_at)
+    VALUES (?,?,'pending',0,?,?)`).run(event, sa.id, queued, queued);
+}
+
+function pendingFeedback({ env, conn, sa }, key, notified, queued = notified) {
+  const db = env.DB.raw, event = 'wfb_' + String(key).padStart(64, '0');
+  db.prepare(`INSERT INTO work_feedback_notifications
+    SELECT ?,namespace,resource_kind,resource_id,resource_ref,project_id,epoch,owner_identity_id,owner_grant_id,owner_worker_id,'[]',?
+    FROM ownership_resources WHERE owner_grant_id=?`).run(event, notified, conn.grant);
+  db.prepare(`INSERT INTO work_feedback_deliveries (notification_id,sub_id,state,next_at,created_at,updated_at)
+    VALUES (?,?,'pending',0,?,?)`).run(event, sa.id, queued, queued);
+}
+
+test('failed shared cleanup still delivers eligible pending work once and leaves expired work quiet', async t => {
+  const fixture = await setup(t), { env, f, a } = fixture, now = Date.now(), errors = [];
+  pendingResult(fixture, 'expired', now - DAY - 500, now - 1000); // Backfilled just before the job aged out.
+  pendingResult(fixture, 'ready', now);
+  pendingFeedback(fixture, 1, now - DAY);
+  t.mock.method(console, 'error', line => errors.push(JSON.parse(line)));
+  env.DB.raw.exec(`
+    CREATE TRIGGER jobs_fault BEFORE DELETE ON crew_jobs BEGIN SELECT RAISE(ABORT,'job fault'); END;
+    CREATE TRIGGER feedback_fault BEFORE DELETE ON work_feedback_notifications BEGIN SELECT RAISE(ABORT,'feedback fault'); END;`);
+  await schedule(env);
+  assert.deepEqual(errors, [{ event: 'crew_maintenance_failed' }, { event: 'feedback_cleanup_failed' }]);
+  const sent = () => f.callbacks.filter(c => c.body.name === CREW_EVENT);
+  assert.deepEqual(sent().map(c => c.body.data.job_id ?? c.body.data.kind), ['job_ready', 'work_feedback']);
+  assert.ok(sent().every(c => c.body.data.worker_id === a.worker_id && c.url.endsWith('/research')));
+  env.DB.raw.exec('DROP TRIGGER jobs_fault; DROP TRIGGER feedback_fault;');
+  await schedule(env);
+  assert.equal(sent().length, 2);
+});
+
+test('a failed crew claim leaves the same profile free to send feedback', async t => {
+  const fixture = await setup(t), { env, f } = fixture, errors = [];
+  pendingResult(fixture, 'ready', Date.now());
+  t.mock.method(console, 'error', line => errors.push(JSON.parse(line)));
+  env.DB.raw.exec(`CREATE TRIGGER claim_fault BEFORE UPDATE ON crew_deliveries WHEN NEW.state='sending'
+    BEGIN SELECT RAISE(ABORT,'claim fault'); END;`);
+  await schedule(env);
+  assert.deepEqual(errors, [{ event: 'crew_tick_failed' }]);
+  assert.deepEqual(f.callbacks.filter(c => c.body.name === CREW_EVENT).map(c => c.body.data.kind), ['work_feedback']);
+});
+
+test('rows expiring after shared cleanup cannot crowd out a delayed profile or trigger extra access checks', async t => {
+  const fixture = await setup(t), { env, conn, f } = fixture;
+  const fast = await connection(env, 'legacy'), maintenance = {};
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const expiring = now - DAY + 500;
+  for (let i = 0; i < 20; i++) pendingResult(fixture, String(i), expiring, expiring, now - 1);
+  for (let i = 0; i < 12; i++) pendingFeedback(fixture, i, expiring, now - 1);
+  pendingResult(fixture, 'fresh', now);
+  pendingFeedback(fixture, 12, now);
+  await tickCrew(fast.resolved, now, maintenance);
+  await deliverWorkFeedback(fast.resolved, maintenance);
+  const before = f.calls.length;
+  now += 1000;
+  await tickCrew(conn.resolved, now, maintenance);
+  assert.equal(await deliverWorkFeedback(conn.resolved, maintenance), 1);
+  assert.equal(f.calls.length - before, 1);
+  const sent = f.callbacks.filter(c => c.body.name === CREW_EVENT);
+  assert.deepEqual(sent.map(c => c.body.eventId), ['evt_job_fresh_result', 'wfb_' + '12'.padStart(64, '0')]);
+});
+
+for (const [reason, invalidate] of [
+  ['lapsed subscription', 'UPDATE crew_subscriptions SET expires_at=0'],
+  ['revoked worker', 'UPDATE crew_workers SET revoked_at=1'],
+  ['revoked grant', 'DELETE FROM oauth_tokens'],
+  ['missing grant binding', 'DELETE FROM oauth_grant_identities'],
+  ['hourly cap', `UPDATE work_feedback_deliveries SET attempts=2,last_attempt_at=created_at;
+    UPDATE crew_deliveries SET attempts=1,last_attempt_at=created_at;
+    UPDATE crew_deliveries SET attempts=2 WHERE notification_id IN (SELECT notification_id FROM crew_deliveries LIMIT 4)`],
+  ['ownership transfer', "UPDATE ownership_resources SET epoch=epoch+1,owner_worker_id=(SELECT id FROM crew_workers WHERE name='Build')"],
+]) test(`full queues after ${reason} leave room for another grant without stale reads`, async t => {
+  const fixture = await setup(t), { env, f } = fixture, now = Date.now();
+  for (let i = 0; i < 12; i++) pendingFeedback(fixture, i, now - 1000);
+  // Resource ownership controls feedback only. A handoff leaves unrelated task results eligible.
+  if (reason !== 'ownership transfer') for (let i = 0; i < 20; i++) pendingResult(fixture, String(i), now - 1000);
+  env.DB.raw.exec(invalidate);
+  const conn = await connection(env, 'tundra_crew'), owner = await conn.worker('Review'), peer = await conn.worker('Peer');
+  const sa = await subscribe(conn, owner, 'review');
+  f.threads.set('thread_ready', { projectId: HARBOR, messages: [] });
+  const claim = await conn.tool('bridge_owner_claim', { ...proof(owner), resource_kind: 'thread', resource_id: 'thread_ready' });
+  assert.equal(claim.isError, undefined);
+  pendingFeedback({ env, conn, sa }, 12, now);
+  pendingResult({ env, conn, sa, a: owner, b: peer }, 'ready', now);
+  const before = f.calls.length;
+  // Leave the stale subscriptions in place, as happens when the shared sweep fails.
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(JSON.parse(line)));
+  t.mock.method(env.DB, 'batch', async () => { throw new Error('cleanup unavailable'); }, { times: 1 });
+  assert.equal(await deliverCrew(conn.resolved), 1);
+  assert.equal(await deliverWorkFeedback(conn.resolved), 1);
+  assert.deepEqual(errors, [{ event: 'crew_delivery_maintenance_failed' }]);
+  assert.deepEqual(f.calls.slice(before).map(c => c.path), ['/api/v1/threads/thread_ready']);
+  const sent = f.callbacks.filter(c => c.body.name === CREW_EVENT);
+  assert.deepEqual(sent.map(c => c.body.data.kind), ['task_result', 'work_feedback']);
+  assert.ok(sent.every(c => c.body.data.worker_id === owner.worker_id && c.url.endsWith('/review')));
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM work_feedback_deliveries WHERE state='pending' AND next_at=0").get().n, 12);
+});
+
+test('already claimed tasks leave room for a fresh result before stale notification cleanup', async t => {
+  const fixture = await setup(t), { env, conn, a, b, sa, f } = fixture, now = Date.now();
+  for (let i = 0; i < 20; i++) await enqueueCrewJob(conn.resolved, conn.grant,
+    { ...proof(b), target_worker_id: a.worker_id, request_id: 'task-' + i, prompt: 'synthetic' }, now);
+  env.DB.raw.prepare(`INSERT INTO crew_deliveries (notification_id,sub_id,state,next_at,created_at,updated_at)
+    SELECT id,?,'pending',0,?,? FROM crew_notifications`).run(sa.id, now, now);
+  env.DB.raw.exec("UPDATE crew_jobs SET state='leased',lease_until=expires_at");
+  pendingResult(fixture, 'ready', now + 1);
+  assert.equal(await deliverCrew(conn.resolved), 1);
+  assert.deepEqual(f.callbacks.filter(c => c.body.name === CREW_EVENT).map(c => c.body.data.job_id), ['job_ready']);
+});
+
+test('a backfilled result that ages out during signing cannot send', async t => {
+  const fixture = await setup(t), { conn, f } = fixture;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  pendingResult(fixture, 'expiring', now - DAY + 500, now);
+  const sign = crypto.subtle.sign.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, 'sign', async (...args) => {
+    const signature = await sign(...args);
+    now += 1000;
+    return signature;
+  });
+  const started = now;
+  await tickCrew(conn.resolved, now);
+  assert.ok(now > started);
+  assert.equal(f.callbacks.filter(c => c.body.name === CREW_EVENT).length, 0);
 });
 
 test('subscription lapse holds feedback for its owner and explicit unsubscribe cancels pending delivery', async t => {

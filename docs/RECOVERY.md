@@ -28,7 +28,7 @@ So one outside check of each `/health` address, alerting on anything but 200, co
 | `schedule_stopped` | The scheduled run has not happened for five minutes. | Check the Worker's cron trigger is `* * * * *` and set it again if missing. |
 | `capy_unauthorized`, `capy_forbidden` | Capy refuses the agent's key. | Create a new key in Capy as the agent (Settings, API), set it as the Worker secret `CAPY_API_KEY`. Scans resume within ten minutes. |
 | `capy_rate_limited`, `capy_unavailable`, `capy_unreachable` | No scan has succeeded for ten minutes because Capy limited, refused or did not answer the calls. | Usually Capy's side; wait. If it persists, read the Worker's log for the `scan` lines. |
-| `scan_incomplete`, `scan_out_of_time` | For ten minutes every scan has used up its forty seconds before reading everything it selected. | This is the bridge's own time allowance, not a refusal by Capy. Slow answers from Capy can cause it, and so can more work than a scan can read. Read the `scan` lines in the log; if it does not clear, it needs investigating. |
+| `scan_incomplete`, `scan_out_of_time` | No scan has succeeded for ten minutes. The last pass ran out of its forty seconds or detected a repeated page cursor within that pass. | Check the `scan` log entries. Slow responses, a backlog or an unsettled message can delay progress. Investigate if the same problem persists. |
 | `scan_failed` | For ten minutes every scan has stopped for a reason the bridge did not expect. | This is a fault inside the bridge, not Capy's. Read the Worker's log and investigate; waiting is not expected to clear it. |
 | `scan_stale` | No scan has succeeded for ten minutes and the last result gives no reason. | Read the Worker's log for the `scan` lines. |
 | `deliveries_failing` | The latest wake was not accepted by ChatGPT, or one is on its third attempt or later. | Check the task still exists in ChatGPT. A wake is retried six times over about 85 minutes. Clears when a wake is accepted, or a day after the last refusal. |
@@ -43,6 +43,9 @@ So one outside check of each `/health` address, alerting on anything but 200, co
   first scan catches up or that nothing is ever missed. A scan reads at most eight issues and eight threads and
   stops after forty seconds, so a backlog takes several scans, and how fairly a large backlog is worked through
   has not been established.
+- `last_ok_scan` records a successful bounded pass. A thread can still have pages left to read, and another
+  pass may check different watches. Cursor checks cover pages read together within a pass. A cycle that
+  spans several runs can go undetected even while health reports success.
 - Kept for a day: a wake still waiting to be sent when its subscription lapses is held, and sent when the task
   subscribes again with the same callback. After a day it is dropped.
 - Not kept: a wake still waiting when the task unsubscribes is cancelled.
