@@ -1,8 +1,9 @@
-import { createMcpHandler, McpServer, ProtocolError } from '@modelcontextprotocol/server';
+import { createMcpHandler, ProtocolError, Server } from '@modelcontextprotocol/server';
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
 import { z } from 'zod';
+import pkg from '../package.json' with { type: 'json' };
 import { definitions, Refused, status, subscribe, unsubscribe } from './events.mjs';
-import { boundedText, sha256hex } from './crypto.mjs';
+import { boundedText } from './crypto.mjs';
 import { CapyError } from './capy.mjs';
 import { capyTools, failure, offered } from './capytools.mjs';
 import { addWatch, removeWatch, watches } from './threads.mjs';
@@ -15,7 +16,6 @@ import { chatRoutingTools, annotateCrewRegistration } from './chat-routing.mjs';
 import { CREW_EVENT, crewEventDefinition, subscribeCrew, unsubscribeCrew, tickCrew } from './crew-events.mjs';
 import { workspaceAgentTools } from './workspace-agents.mjs';
 import { profileTools } from './profile.mjs';
-import { clientProfileOfGrant, unauthorized } from './oauth.mjs';
 import { guardedCapyTools } from './capy-gateway.mjs';
 import { ownershipTools } from './ownership.mjs';
 import { resolveWorkResource, restrictedIdentity } from './capy-access.mjs';
@@ -54,8 +54,17 @@ const bridgeTools = [
 } }));
 
 const WATCH_CHANGES = new Set(['bridge_thread_watch_add', 'bridge_thread_watch_remove']);
+const REASONS = new Set(['unknown_event', 'invalid_subscription_arguments', 'unsupported_delivery', 'invalid_signing_secret', 'callback_destination_blocked',
+  'challenge_failed', 'admission_cap_reached', 'invalid_unsubscribe_arguments', 'unknown_target', 'unsupported_scope', 'unknown_tool', 'unclassified',
+  'worker_unavailable', 'worker_already_subscribed', 'subscription_conflict']);
 
-function server(env, grant, client, ctx) {
+function server(env, grant, client, ctx, diagnostic) {
+  // JSON-RPC refusals can have HTTP status 200. Record only fixed labels at their source.
+  const refused = (code, message, reason) => {
+    diagnostic.error_code = Number.isInteger(code) ? code : null;
+    diagnostic.error_reason = REASONS.has(reason) ? reason : 'unlisted';
+    return new ProtocolError(code, message, { reason });
+  };
   // A write this Worker has not switched on is not listed, and calling it is the same as calling a tool that does not exist.
   const ordinaryTools = guardedCapyTools(env, capyTools.filter(tool => offered(env, tool.name)));
   const continuity = continuityTools(env, ordinaryTools);
@@ -65,14 +74,16 @@ function server(env, grant, client, ctx) {
     ...(client === 'chatgpt' ? chatRoutingTools(env) : []), ...resourcePlanningTools(env), ...usageTools(env),
     ...(!restrictedIdentity(env) ? workspaceAgentTools(env) : []), ...profileTools(env),
     ...ownershipTools(env, (e, g, reference) => resolveWorkResource(e, reference)), ...workFeedbackTools(env)];
-  const mcp = new McpServer({ name: 'capy-wake-bridge', version: '0.3.0' },
-    { capabilities: { tools: {}, ...(client === 'chatgpt' ? { events: {} } : {}) }, jsonSchemaValidator: validator,
+  const mcp = new Server({ name: 'capy-wake-bridge', version: pkg.version },
+    { capabilities: { tools: { listChanged: false }, ...(client === 'chatgpt' ? { events: {} } : {}) }, jsonSchemaValidator: validator,
       ...(continuity.length ? { instructions: continuityInstructions(continuity) } : {}) });
-  mcp.server.setRequestHandler('tools/list', () => ({ tools: tools.map(({ run, ...tool }) => tool) }));
+  mcp.setRequestHandler('tools/list', () => ({ tools: tools.map(({ run, ...tool }) => tool) }));
   // Only a tool on the list can be called, and only with input that fits its schema.
-  mcp.server.setRequestHandler('tools/call', async request => {
+  mcp.setRequestHandler('tools/call', async request => {
     const tool = tools.find(t => t.name === request.params?.name), args = request.params?.arguments ?? {};
-    if (!tool) throw new ProtocolError(-32602, 'Unknown tool', { reason: 'unknown_tool' });
+    if (!tool) throw refused(-32602, 'Unknown tool', 'unknown_tool');
+    // A stream can open before the tool completes. Once dispatched it logs its own outcome.
+    diagnostic.toolDispatched = true;
     // Conversation metadata is a correlation hint inside this authenticated grant, never permission.
     // Keep it out of tool arguments, logs, ordinary Capy requests, and returned credentials.
     const context = { client, metadata: request.params?._meta };
@@ -94,65 +105,50 @@ function server(env, grant, client, ctx) {
   const guarded = operation => async params => {
     try { return await operation(env, grant, params); }
     catch (e) {
-      if (e instanceof Refused) throw new ProtocolError(e.code, 'Event request refused', { reason: e.reason });
-      throw new ProtocolError(-32603, 'Event request failed', { reason: 'unclassified' });
+      if (e instanceof Refused) throw refused(e.code, 'Event request refused', e.reason);
+      throw refused(-32603, 'Event request failed', 'unclassified');
     }
   };
   if (client === 'chatgpt') {
-    mcp.server.setRequestHandler('events/list', { params: object, result: object }, async () => ({ events: [...definitions(), ...(env.DOT_ROUTING_ENABLED === 'true' ? [crewEventDefinition] : [])] }));
-    mcp.server.setRequestHandler('events/subscribe', { params: object, result: object }, guarded((e, g, p) => p.name === CREW_EVENT ? subscribeCrew(e, g, p) : subscribe(e, g, p)));
-    mcp.server.setRequestHandler('events/unsubscribe', { params: object, result: object }, guarded((e, g, p) => p.name === CREW_EVENT || p.id?.startsWith?.('crewsub_') ? unsubscribeCrew(e, g, p) : unsubscribe(e, g, p)));
+    mcp.setRequestHandler('events/list', { params: object, result: object }, async () => ({ events: [...definitions(), ...(env.DOT_ROUTING_ENABLED === 'true' ? [crewEventDefinition] : [])] }));
+    mcp.setRequestHandler('events/subscribe', { params: object, result: object }, guarded((e, g, p) => p.name === CREW_EVENT ? subscribeCrew(e, g, p) : subscribe(e, g, p)));
+    mcp.setRequestHandler('events/unsubscribe', { params: object, result: object }, guarded((e, g, p) => p.name === CREW_EVENT || p.id?.startsWith?.('crewsub_') ? unsubscribeCrew(e, g, p) : unsubscribe(e, g, p)));
   }
-  mcp.server.registerCapabilities({ tools: { listChanged: false } });
   return mcp;
 }
 
 // Room for one file sent inside a tool call (1 MiB as base64) and no more. Only an approved connection gets this far.
 const MAX_BODY = 1_500_000;
 const METHODS = new Set(['server/discover', 'tools/list', 'tools/call', 'events/list', 'events/subscribe', 'events/unsubscribe', 'ping']);
-const REASONS = new Set(['unknown_event', 'invalid_subscription_arguments', 'unsupported_delivery', 'invalid_signing_secret', 'callback_destination_blocked',
-  'challenge_failed', 'admission_cap_reached', 'invalid_unsubscribe_arguments', 'unknown_target', 'unsupported_scope', 'unknown_tool', 'unclassified']);
-// Ids come from the caller, so the log carries a short fingerprint of each instead of the value.
-const fingerprint = async id => ['string', 'number'].includes(typeof id) ? (await sha256hex(String(id))).slice(0, 12) : null;
 
-// One line per MCP request: what was asked and how it was answered. Every field is a fixed label, a number or
-// a fingerprint, so nothing the caller sent (arguments, ids, credentials) and no result can appear in it.
-async function outcome(asked, response) {
-  const type = response.headers.get('Content-Type') ?? '';
-  const row = { event: 'mcp', status: response.status, content_type: type.startsWith('application/json') ? 'json' : type.startsWith('text/event-stream') ? 'stream' : 'other', ...asked };
-  if (row.content_type === 'json') {
-    try {
-      const body = await response.clone().json();
-      row.answered = 'error' in body ? 'error' : 'result' in body ? 'result' : 'other';
-      row.response_id = await fingerprint(body.id);
-      if (body.error) {
-        row.error_code = Number.isInteger(body.error.code) ? body.error.code : null;
-        row.error_reason = REASONS.has(body.error.data?.reason) ? body.error.data.reason : 'unlisted';
-      }
-    } catch { row.answered = 'unreadable'; }
-  }
-  console.log(JSON.stringify(row));
-}
-
-export async function handleMcp(request, env, grant, ctx) {
-  const client = await clientProfileOfGrant(env, grant);
-  if (!client) return unauthorized(request);
+export async function handleMcp(request, { identity: env, grant, client }, ctx) {
   // Server-to-server MCP normally has no Origin. If a browser supplies it, validate it exactly.
   const origin = request.headers.get('Origin');
   const allowedOrigins = [new URL(request.url).origin, ...(client === 'claude' ? ['https://claude.ai'] : client === 'chatgpt' ? ['https://chatgpt.com'] : [])];
   if (origin !== null && !allowedOrigins.includes(origin)) return Response.json({ error: 'origin_not_allowed' }, { status: 403 });
-  // Read once, within the limit, before anything parses it; the handler then gets the same bytes.
+  // Supplying parsedBody bypasses the SDK reader, so enforce the raw limit first.
   const text = await boundedText(request, MAX_BODY);
   if (text === null) return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request too large' } }, { status: 413 });
-  let asked = { method: 'unreadable' };
-  try {
-    const body = JSON.parse(text);
-    asked = { method: METHODS.has(body?.method) ? body.method : 'other', request_id: await fingerprint(body?.id) };
-  } catch { /* the handler reports the malformed body */ }
-  request = new Request(request.url, { method: 'POST', headers: request.headers, body: text });
-  const handler = createMcpHandler(() => server(env, grant, client, ctx), { legacy: client === 'chatgpt' ? 'reject' : 'stateless', responseMode: 'auto', maxRequestBodySize: MAX_BODY, maxSubscriptions: 0, keepAliveMs: 0 });
-  const response = await handler.fetch(request);
+  // Decoding malformed UTF-8 can expand a body when re-encoded. Leave that exceptional
+  // oversize case and malformed or empty JSON to the SDK for its protocol-specific errors.
+  const expanded = text.length > MAX_BODY / 3 && text.includes('\uFFFD') && new TextEncoder().encode(text).byteLength > MAX_BODY;
+  let parsedBody;
+  if (!expanded) {
+    try { parsedBody = JSON.parse(text); } catch { /* SDK handles the original decoded text below */ }
+  }
+  if (parsedBody === undefined) request = new Request(request.url, { method: 'POST', headers: request.headers, body: text });
+  const method = parsedBody === undefined ? 'unreadable' : METHODS.has(parsedBody?.method) ? parsedBody.method : 'other';
+  const diagnostic = { event: 'mcp', method };
+  const handler = createMcpHandler(() => server(env, grant, client, ctx, diagnostic), { legacy: client === 'chatgpt' ? 'reject' : 'stateless',
+    responseMode: 'auto', maxRequestBodySize: MAX_BODY, maxSubscriptions: 0, keepAliveMs: 0 });
+  const response = await handler.fetch(request, { parsedBody });
   response.headers.set('Cache-Control', 'private, no-store');
-  await outcome(asked, response);
+  // The dispatcher logs tool outcomes. Other requests include transport metadata.
+  // Never clone the response or log caller-supplied IDs, names or error text.
+  if (!diagnostic.toolDispatched) {
+    const type = response.headers.get('Content-Type') ?? '';
+    console.log(JSON.stringify({ ...diagnostic, status: response.status,
+      content_type: type.startsWith('application/json') ? 'json' : type.startsWith('text/event-stream') ? 'stream' : 'other' }));
+  }
   return response;
 }

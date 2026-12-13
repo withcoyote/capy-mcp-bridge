@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import pkg from '../package.json' with { type: 'json' };
 import { environment } from './d1.mjs';
-import { legacyRpc, REDIRECT, registerClient, rpc, tokens } from './helpers.mjs';
+import { call, legacyRpc, REDIRECT, registerClient, rpc, tokens } from './helpers.mjs';
 
 const CLAUDE = 'https://claude.ai/api/mcp/auth_callback';
 test('client apps are opt-in and registration never mixes their redirects', async () => {
@@ -25,7 +26,8 @@ test('Claude uses OAuth and ordinary tools in both protocol eras, with no OpenAI
   const access = (await tokens(env, 'claude-test-verifier-'.repeat(3), CLAUDE, 'test')).body.access_token;
   const initialized = await legacyRpc(env, access, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'ChatGPT', version: 'spoofed-label' } });
   assert.equal(initialized.status, 200);
-  assert.ok(initialized.body.result.capabilities.tools);
+  assert.deepEqual(initialized.body.result.capabilities.tools, { listChanged: false });
+  assert.deepEqual(initialized.body.result.serverInfo, { name: 'capy-wake-bridge', version: pkg.version });
   assert.equal(initialized.body.result.capabilities.events, undefined);
   const oldTools = await legacyRpc(env, access, 'tools/list');
   assert.ok(oldTools.body.result.tools.some(tool => tool.name === 'capy_thread_get'));
@@ -45,4 +47,45 @@ test('MCP rejects untrusted browser Origins and keeps ChatGPT protocol policy', 
   const incompatible = await legacyRpc(env, access, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'Claude', version: 'spoofed-label' } });
   assert.ok(incompatible.body.error, 'caller-controlled name must not enable another client protocol profile');
   assert.equal((await rpc(env, access, 'tools/list')).status, 200);
+});
+
+test('empty and malformed MCP bodies retain each client’s SDK parse errors', async () => {
+  const env = { ...environment(), OAUTH_CLIENTS: 'chatgpt,claude' };
+  for (const [redirect, message] of [[REDIRECT, 'Parse error: the request body is not valid JSON'], [CLAUDE, 'Parse error: Invalid JSON']]) {
+    const access = (await tokens(env, 'v'.repeat(50), redirect)).body.access_token;
+    const headers = { Authorization: 'Bearer ' + access, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    for (const body of ['', '{"jsonrpc":']) {
+      const response = await call(env, '/mcp', { method: 'POST', headers, body });
+      assert.equal(response.status, 400);
+      assert.equal(response.headers.get('Cache-Control'), 'private, no-store');
+      assert.deepEqual(await response.json(), { jsonrpc: '2.0', id: null, error: { code: -32700, message } });
+    }
+  }
+});
+
+test('MCP retains the raw and replacement-decoded UTF-8 limits, including the exact boundary', async () => {
+  const env = environment(), access = (await tokens(env)).body.access_token, max = 1_500_000;
+  const version = '2026-07-28';
+  const headers = { Authorization: 'Bearer ' + access, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+    'mcp-protocol-version': version, 'mcp-method': 'tools/list' };
+  const [start, end] = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: {
+    'io.modelcontextprotocol/protocolVersion': version, 'io.modelcontextprotocol/clientCapabilities': {},
+    'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' }, 'test/padding': '#' } } }).split('#').map(text => Buffer.from(text));
+  const send = (size, malformed) => {
+    const padding = size - start.length - end.length;
+    // Each invalid byte becomes one replacement character occupying three UTF-8 bytes.
+    const invalid = malformed ? Math.floor(padding / 3) : 0;
+    const body = Buffer.concat([start, Buffer.alloc(invalid, 0xff), Buffer.alloc(padding - 3 * invalid, 65), end]);
+    return call(env, '/mcp', { method: 'POST', headers, body });
+  };
+  for (const malformed of [false, true]) {
+    const exact = await send(max, malformed);
+    assert.equal(exact.status, 200);
+    assert.ok((await exact.json()).result);
+    const over = await send(max + 1, malformed);
+    assert.equal(over.status, 413);
+    assert.deepEqual((await over.json()).error, malformed
+      ? { code: -32000, message: 'Payload Too Large: Request body must not exceed 1500000 bytes' }
+      : { code: -32600, message: 'Request too large' });
+  }
 });

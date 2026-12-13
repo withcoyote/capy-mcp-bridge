@@ -1,7 +1,7 @@
 // Explicit queue-only delegation to an authenticated OAuth connection. Existing worker
 // capability tools and ownership proofs remain unchanged. A chat ID never authorizes this lane.
 import { canonical, randomToken, sha256hex, seal, open } from './crypto.mjs';
-import { authenticateCrewWorker, CrewError, CREW_LIMITS, crewJobView as jobView, crewTool as tool } from './crew.mjs';
+import { authenticateCrewWorker, CrewError, CREW_LIMITS, JOB_SUMMARY_COLUMNS, crewJobView as jobView, crewTool as tool } from './crew.mjs';
 import { identityEnabled, identityId, resolveIdentityEnvironment } from './identities.mjs';
 
 export const CONNECTION_DELEGATION_ACK = 'allow_this_connection_to_act_as_this_worker';
@@ -168,7 +168,7 @@ export async function listConnectionJobs(env, grant, args, now) {
   const authority = await authorityFor(env, grant, args.worker_id, 'read', now);
   const limit = seconds(args.limit, 25, 1, 50), g = guard(authority, 'read', at(now));
   enabled(env, grant);
-  const rows = await stmt(env, 'SELECT * FROM crew_jobs WHERE grant_id=? AND (requester_worker_id=? OR target_worker_id=?) AND ' +
+  const rows = await stmt(env, `SELECT ${JOB_SUMMARY_COLUMNS} FROM crew_jobs WHERE grant_id=? AND (requester_worker_id=? OR target_worker_id=?) AND ` +
     g.sql + ' ORDER BY created_at DESC,id DESC LIMIT ?', grant, args.worker_id, args.worker_id, ...g.values, limit).all();
   // A revocation between the admission read and the final list must not appear as an empty queue.
   const check = guard(authority, 'read', at(now));

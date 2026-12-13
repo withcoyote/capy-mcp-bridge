@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setDatabaseClock } from './d1.mjs';
 import { identityEnvironment, connection, fakeIdentityCapy, HARBOR, HOME } from './identity-fixtures.mjs';
-import { rpc, call } from './helpers.mjs';
+import { rpc } from './helpers.mjs';
 import { maintainCrew } from '../src/crew.mjs';
 
 const ACKNOWLEDGEMENT = 'allow_this_connection_to_act_as_this_worker';
@@ -136,7 +136,11 @@ test('same-grant connection authority completes a task without exposing the work
   assert.equal(result.state, 'completed');
   assert.equal(result.result, 'Synthetic result.');
   const requesterRead = ok(await conn.tool('bridge_task_get', { ...identity(lead), job_id: job.job_id }));
-  assert.equal(requesterRead.result, 'Synthetic result.');
+  const { prompt, result: saved, ...summary } = requesterRead;
+  assert.ok(prompt);
+  assert.equal(saved, result.result);
+  assert.deepEqual(ok(await conn.tool('bridge_task_list', identity(lead))).jobs, [summary]);
+  assert.deepEqual(ok(await conn.tool('bridge_connection_task_list', { worker_id: target.worker_id })).jobs, [summary]);
   assert.equal(count(env, 'crew_notifications'), 1);
   assert.equal(env.DB.raw.prepare('SELECT kind FROM crew_notifications').get().kind, 'task_result');
   assert.equal(JSON.stringify([lease, result, requesterRead]).includes(target.worker_token), false);
@@ -503,15 +507,8 @@ test('conversation metadata is irrelevant to explicit connection authority and c
   const { env, conn, target, job } = await delegatedJob(t);
   async function inConversation(access, session, args) {
     const name = 'bridge_connection_task_get';
-    const response = await call(env, '/mcp', { method: 'POST',
-      headers: { Authorization: `Bearer ${access}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-        'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': name },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args,
-        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
-          ...(session === undefined ? {} : { 'openai/session': session }) } } }),
-    });
-    return (await response.json()).result;
+    const { body } = await rpc(env, access, 'tools/call', { name, arguments: args }, { 'openai/session': session });
+    return body.result;
   }
   const args = { worker_id: target.worker_id, job_id: job.job_id };
   for (const session of [undefined, 'original-chat', 'another-chat', 'forged-route']) {

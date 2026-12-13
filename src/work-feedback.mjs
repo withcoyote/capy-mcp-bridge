@@ -123,22 +123,29 @@ function callbackAllowed(env, value) {
   } catch { return false; }
 }
 
-export async function deliverWorkFeedback(env) {
-  if (!enabled(env)) return 0;
-  const now = Date.now(), identity = identityId(env);
-  await env.DB.batch([
+function cleanupFeedback(env, now) {
+  return env.DB.batch([
     sql(env, "DELETE FROM work_feedback_notifications WHERE created_at<=?", now - DAY),
     sql(env, "DELETE FROM work_feedback_deliveries WHERE created_at<=?", now - DAY),
     sql(env, "UPDATE work_feedback_deliveries SET state='pending',lease=NULL WHERE state='sending' AND lease_until<=?", now),
+  ]);
+}
+
+export async function deliverWorkFeedback(env, maintenance = {}) {
+  if (!enabled(env)) return 0;
+  await (maintenance.feedback ??= cleanupFeedback(env, Date.now()));
+  const now = Date.now(), identity = identityId(env);
+  // The backfill budget belongs to this identity and namespace.
+  const [, { results: due }] = await env.DB.batch([
     sql(env, `INSERT OR IGNORE INTO work_feedback_deliveries (notification_id,sub_id,state,next_at,created_at,updated_at)
       SELECT n.id,s.id,'pending',?,?,? FROM work_feedback_notifications n JOIN crew_subscriptions s
         ON s.worker_id=n.worker_id AND s.grant_id=n.grant_id WHERE n.identity_id=? AND n.namespace=? AND s.expires_at>? AND n.created_at>?
         AND NOT EXISTS (SELECT 1 FROM work_feedback_deliveries d WHERE d.notification_id=n.id AND d.sub_id=s.id)
       ORDER BY n.created_at LIMIT 64`, now, now, now, identity, env.OWNERSHIP_NAMESPACE, now, now - DAY),
+    sql(env, `SELECT d.notification_id,d.sub_id FROM work_feedback_deliveries d
+      JOIN work_feedback_notifications n ON n.id=d.notification_id
+      WHERE d.state='pending' AND d.next_at<=? AND n.identity_id=? AND n.namespace=? ORDER BY d.created_at LIMIT 12`, now, identity, env.OWNERSHIP_NAMESPACE),
   ]);
-  const due = (await sql(env, `SELECT d.notification_id,d.sub_id FROM work_feedback_deliveries d
-    JOIN work_feedback_notifications n ON n.id=d.notification_id
-    WHERE d.state='pending' AND d.next_at<=? AND n.identity_id=? AND n.namespace=? ORDER BY d.created_at LIMIT 12`, now, identity, env.OWNERSHIP_NAMESPACE).all()).results;
   let sent = 0;
   for (const item of due) {
     if (!enabled(env)) break;
@@ -190,7 +197,7 @@ export async function deliverWorkFeedback(env) {
   return sent;
 }
 
-export async function tickWorkFeedback(env) {
+export async function tickWorkFeedback(env, maintenance = {}) {
   if (!enabled(env)) return;
   const now = Date.now(), deadline = now + 20_000;
   const owners = (await sql(env, `SELECT r.*,CASE WHEN r.epoch=1 THEN COALESCE((SELECT MIN(c.dispatched_at) FROM ownership_creations c
@@ -205,7 +212,7 @@ export async function tickWorkFeedback(env) {
       AND EXISTS (SELECT 1 FROM crew_subscriptions s WHERE s.worker_id=w.id AND s.grant_id=w.grant_id AND s.expires_at>?)
     ORDER BY COALESCE(f.checked_at,0),r.resource_id LIMIT 4`, env.OWNERSHIP_NAMESPACE, identityId(env), now, now, now).all()).results;
   for (const owner of owners) { if (Date.now() >= deadline) break; await scanOne(env, owner, deadline); }
-  await deliverWorkFeedback(env);
+  await deliverWorkFeedback(env, maintenance);
 }
 
 export function workFeedbackTools(env) {

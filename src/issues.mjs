@@ -36,13 +36,15 @@ const fingerprint = value => sha256hex(canonical(value));
 
 // held is the scan in progress: { lease, deadline }. Reads stop at the deadline and writes need the lease.
 async function listed(env, field, held) {
-  const found = new Map();
+  const found = new Map(), cursors = new Set();
   let cursor;
   for (let page = 0; page < PAGES; page++) {
     const body = await capy(env, '/issues', { [field]: env.ACTOR_ID, status: 'all', limit: PAGE, cursor }, held.deadline);
     for (const item of body.items) if (ID.test(item.id ?? '') && ID.test(item.code ?? '') && ID.test(item.projectId ?? '') && projectAllowed(env, item.projectId)) found.set(item.id, item);
     cursor = body.cursor;
     if (!cursor) return found;
+    if (cursors.has(cursor)) throw new CapyError('scan_incomplete');
+    cursors.add(cursor);
   }
   throw new CapyError('capy_listing_too_long');
 }
@@ -72,9 +74,9 @@ async function discover(env, now, held) {
 
 // One entry of the event's changes list. record is the Capy comment or timeline entry it came from; a change
 // seen only as list membership has no record, author or time of its own.
-async function change(env, row, name, sourceKind, record, occurredAt, evidence, now) {
+async function change(env, row, name, sourceKind, record, occurredAt, evidence, now, digest) {
   const identity = identityId(env);
-  const sourceId = record?.id ?? row.id, sourceFingerprint = await fingerprint(record ?? [env.ACTOR_ID, name, row.updated_at]);
+  const sourceId = record?.id ?? row.id, sourceFingerprint = digest ?? await fingerprint(record ?? [env.ACTOR_ID, name, row.updated_at]);
   return { changeId: 'evt_' + await fingerprint([...(identity === 'legacy' ? [] : [identity]), env.TARGET, row.id, name, sourceKind, sourceId, sourceFingerprint]), name, timestamp: occurredAt ?? iso(now),
     sourceKind, sourceId, sourceFingerprint, actor: actorOf(record?.author ?? record?.actor), occurredAt, observedAt: iso(now),
     timestampBasis: occurredAt ? 'source' : 'observed', evidence, authority: AUTHORITY };
@@ -85,26 +87,28 @@ async function changesIn(env, row, now, held) {
   const seen = JSON.parse(row.comments), next = {}, changes = [], tag = '<@' + env.ACTOR_ID + '>';
   let tagger = null, bridgeTagged = false;
   for (const c of comments) {
-    const print = (await fingerprint(c)).slice(0, 16), before = seen[c.id], tags = String(c.body).includes(tag);
+    const digest = await fingerprint(c), print = digest.slice(0, 16), before = seen[c.id], tags = String(c.body).includes(tag);
     next[c.id] = print;
     if (isBridgeAuthored(env, c)) { bridgeTagged ||= tags; continue; }
-    if (tags && !(Date.parse(tagger?.createdAt) >= Date.parse(c.createdAt))) tagger = c;
+    if (tags && !(Date.parse(tagger?.comment.createdAt) >= Date.parse(c.createdAt))) tagger = { comment: c, digest };
     if (before === print) continue;
     // On an issue the agent is tagged in but not assigned to, a comment is news only if it tags the agent.
     // One old tag keeps the issue in the agent's listing, and what other people then say there is not for it.
     if (!row.assigned && !tags) continue;
     if (before) {
-      if (c.editedAt) changes.push(await change(env, row, 'capy.issue.comment.updated', 'comment', c, at(c.editedAt), tags ? 'comment_tags_agent' : 'involved_issue_comment', now));
+      if (c.editedAt) changes.push(await change(env, row, 'capy.issue.comment.updated', 'comment', c, at(c.editedAt), tags ? 'comment_tags_agent' : 'involved_issue_comment', now, digest));
     } else if (Date.parse(c.createdAt) > row.first_seen) {
-      changes.push(await change(env, row, tags ? 'capy.issue.mentioned' : 'capy.issue.comment.created', 'comment', c, at(c.createdAt), tags ? 'comment_tags_agent' : 'involved_issue_comment', now));
+      changes.push(await change(env, row, tags ? 'capy.issue.mentioned' : 'capy.issue.comment.created', 'comment', c, at(c.createdAt), tags ? 'comment_tags_agent' : 'involved_issue_comment', now, digest));
     }
   }
   // Newly listed as mentioning the agent: name the comment that did it, or fall back to the listing itself
   // (a tag in the description has no comment). Tags written by a configured bridge
   // identity are not automatic wake requests, including after that profile is disabled.
   if (row.mentioned && !row.seen_mentioned) {
-    if (tagger) { if (!changes.some(c => c.sourceId === tagger.id)) changes.push(await change(env, row, 'capy.issue.mentioned', 'comment', tagger, at(tagger.createdAt), 'comment_tags_agent', now)); }
-    else if (!bridgeTagged) changes.push(await change(env, row, 'capy.issue.mentioned', 'issue_membership', null, null, 'issue_mention_filter_membership', now));
+    if (tagger) {
+      const { comment, digest } = tagger;
+      if (!changes.some(c => c.sourceId === comment.id)) changes.push(await change(env, row, 'capy.issue.mentioned', 'comment', comment, at(comment.createdAt), 'comment_tags_agent', now, digest));
+    } else if (!bridgeTagged) changes.push(await change(env, row, 'capy.issue.mentioned', 'issue_membership', null, null, 'issue_mention_filter_membership', now));
   }
   // Newly assigned: the timeline says who did it. Bridge-authored assignments are
   // quiet here; explicit crew queue work has its own independent delivery path.

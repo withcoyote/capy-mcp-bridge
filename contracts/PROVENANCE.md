@@ -4,13 +4,19 @@
 
 The Worker builds its Capy tools from `contracts/contract.json`. That file is derived from Capy's published API description, which is Capy's material, so it is **not shipped here**: not the description, not the derived file, not a built Worker. You generate it on your own machine from a copy of the description that you obtain yourself.
 
-- The description fetched from [Capy's API reference](https://docs.capy.ai/openapi.json) on 2026-12-12 (UTC) contains 122 operations in 351692 bytes. Its SHA-256 is `4d118cf932eb8da55b10c64e81b6811e3a304c7b8fc5d3cb41a0126b41a2ee94`.
-- The generator must produce a 197835-byte contract with SHA-256 `8ff72e6cb26d67f6f34457452e751827c6e0b98d8d9ea5670cc98452e2ca96b8`.
+- The description fetched from [Capy's API reference](https://docs.capy.ai/openapi.json) on 2026-12-13 (UTC) contains 122 operations in 352791 bytes. Its SHA-256 is `104ffdaabad112fa1faae36f9b2dbe56d9b699caec7dd40046925128c4f77780`.
+- The generator must produce a 197915-byte contract with SHA-256 `af4e49f2b34fa6cc172165049dad124bafc5d2310658cbb4fd5ec36f61202d12`.
 - `tools/contract/generate.mjs` accepts only that description and writes only that contract. Anything else stops with an explanation and writes nothing; tests and builds refuse to run without the pinned contract in place.
-- **Capy updates its description from time to time.** When it does, a copy fetched that day no longer matches the pin and is refused. That is deliberate: a changed description is reviewed, and its effect on every tool compared, before a new release pins it. It is never accepted automatically. Until then, `--fetch` stops and there is no supported way to install from public sources; only someone who already holds a copy of the pinned description can build. This project does not distribute one.
+- **Capy updates its description from time to time.** When it does, a copy fetched that day no longer matches the pin and is refused. A changed description requires a new qualification; it is never accepted automatically. Use `--fetch --save-openapi /private/path/reviewed.json` to retain the verified input outside this checkout, then rebuild with `--openapi` without a download. Both pins are checked before the archive is written, and existing files are never replaced. Back up the input privately alongside the matching Git revision. This does not guarantee future fresh installs from public sources: no immutable upstream download has been established, and this project does not distribute the description.
 - Whether you may obtain and use Capy's API description is between you and Capy's terms. This project grants no rights in it.
 
-## What changed since 2026-12-11
+## 2026-12-13 qualification
+
+The public description changed after the previous qualification, so a fresh checkout could no longer complete the documented contract step. The new input was fetched independently twice with the same fingerprint. All 122 operation IDs have existing policy rows; no operation or field-policy rule was added. The existing catalog fingerprints, required-field checks, project-scope restrictions and execution-target gates pass unchanged against the new contract. The full source suite and build also run against this input; see [Verification](../docs/VERIFICATION.md) for the final integrated results.
+
+The previous raw input was unavailable, and an attempted reconstruction did not reproduce the previous contract hash. This qualification therefore does **not** claim an exact old/new schema diff or unchanged upstream response schemas. The prior pins were source `4d118cf932eb8da55b10c64e81b6811e3a304c7b8fc5d3cb41a0126b41a2ee94` and contract `8ff72e6cb26d67f6f34457452e751827c6e0b98d8d9ea5670cc98452e2ca96b8`. The current request contract is explicitly requalified against the repository's existing policy and behavioral tests. Neither pin check was removed or relaxed.
+
+## Previous qualification: 2026-12-11 to 2026-12-12
 
 We reconstructed the prior generated contract for comparison and verified its full 196004 bytes against the previous SHA-256 pin, `a5ab7d14d96b0a1beb4e5853228e792663353a6c43138a3986736a3a016b34da`. We used the previous policy, date and source fingerprint, removed the two issue sort parameters and restored the prior issue cursor pattern. The original upstream file was unavailable, so this comparison cannot establish whether response schemas changed.
 

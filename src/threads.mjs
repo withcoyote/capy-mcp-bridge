@@ -74,7 +74,8 @@ function prose(body) {
 }
 function tags(message, env) {
   let body = String(message.text ?? '');
-  if (body.length > LONGEST) return false;
+  // Removing markup can join fragments of a tag, so only test for missing characters here.
+  if (body.length > LONGEST || !body.includes('<') || !body.includes('@')) return false;
   body = body.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '').replace(/(?:```|~~~)[\s\S]*$/, '');
   return prose(body.split('\n').filter(line => !line.trimStart().startsWith('>')).join('\n')).includes('<@' + env.ACTOR_ID + '>');
 }
@@ -121,7 +122,7 @@ export async function removeWatch(env, threadId) {
 async function check(env, watch, subs, now, held) {
   const identity = identityId(env);
   const seen = JSON.parse(watch.seen), mentions = [];
-  let cursor = watch.cursor, more = true;
+  let cursor = watch.cursor, more = true, complete = true;
   // Marked read before reading, so a thread whose read never finishes does not stay first in line.
   await env.DB.prepare('UPDATE watches SET checked_at = ? WHERE identity_id = ? AND enrollment = ? AND ' + HELD).bind(now, identity, watch.enrollment, held.lease, identity).run();
   const read = async after => {
@@ -137,8 +138,12 @@ async function check(env, watch, subs, now, held) {
     return body.cursor;
   };
   try {
+    const history = new Set();
     for (let page = 0; more && page < (watch.baselined ? 1 : BASELINE_PAGES); page++) {
+      history.add(cursor);
       const next = await read(cursor);
+      // Retry from this page next time, without rewinding to the repeated cursor.
+      if (next != null && history.has(next)) { complete = false; break; }
       cursor = next ?? cursor;
       more = next != null;
     }
@@ -146,7 +151,13 @@ async function check(env, watch, subs, now, held) {
     // for a tag. This is extra: it moves no cursor, the read above still reaches everything in order, and a tag
     // found either way wakes once. Capy does not document reading from a time, so if it refuses, nothing is lost.
     try {
-      for (let after = more && position(now - RECENT_MS), page = 0; after && page < RECENT_PAGES; page++) after = await read(after);
+      const recent = new Set();
+      for (let after = more && position(now - RECENT_MS), page = 0; after && page < RECENT_PAGES; page++) {
+        if (history.has(after)) break; // The two windows can overlap.
+        recent.add(after);
+        after = await read(after);
+        if (recent.has(after)) { complete = false; break; }
+      }
     } catch (e) {
       if (!(e instanceof CapyError) || ![400, 422].includes(e.status)) throw e;
     }
@@ -154,7 +165,7 @@ async function check(env, watch, subs, now, held) {
     // A thread that has gone or cannot be read is marked and must not hold up the others.
     if (!(e instanceof CapyError) || ![403, 404].includes(e.status)) throw e;
     await env.DB.prepare('UPDATE watches SET problem = ?, checked_at = ? WHERE identity_id = ? AND enrollment = ? AND ' + HELD).bind(e.reason, now, identity, watch.enrollment, held.lease, identity).run();
-    return 0;
+    return { woke: 0, complete };
   }
   const statements = [env.DB.prepare('UPDATE watches SET cursor = ?, seen = ?, baselined = ?, checked_at = ?, problem = NULL WHERE identity_id = ? AND enrollment = ? AND ' + HELD)
     .bind(cursor, JSON.stringify(Object.fromEntries(Object.entries(seen).slice(-REMEMBER))), Number(watch.baselined || !more), now, identity, watch.enrollment, held.lease, identity)];
@@ -167,7 +178,7 @@ async function check(env, watch, subs, now, held) {
     statements.push(...queue(env, event, watch.thread, subs, now, held.lease, watch.enrollment));
   }
   const [recorded] = await env.DB.batch(statements);
-  return recorded.meta.changes ? events : 0;
+  return { woke: recorded.meta.changes ? events : 0, complete };
 }
 
 export async function scanThreads(env, subs, now, held) {
@@ -175,11 +186,13 @@ export async function scanThreads(env, subs, now, held) {
   const project = projectScope(env, 'project');
   const due = (await env.DB.prepare('SELECT * FROM watches WHERE identity_id = ? AND ' + project.sql + ' ORDER BY checked_at LIMIT ?')
     .bind(identityId(env), ...project.values, READS).all()).results;
-  let checked = 0, woke = 0;
+  let checked = 0, woke = 0, complete = true;
   for (const watch of due) {
     if (Date.now() >= held.deadline) break;
-    woke += await check(env, watch, subs, now, held);
+    const result = await check(env, watch, subs, now, held);
+    woke += result.woke;
+    complete &&= result.complete;
     checked++;
   }
-  return { checked, woke, complete: checked === due.length };
+  return { checked, woke, complete: complete && checked === due.length };
 }

@@ -5,6 +5,7 @@ import { subscribeCrew, unsubscribeCrew, CREW_EVENT } from '../src/crew-events.m
 import { deliverWorkFeedback, tickWorkFeedback } from '../src/work-feedback.mjs';
 import { SECRET, expectedSignature } from './helpers.mjs';
 import { position } from '../src/threads.mjs';
+import worker from '../src/worker.mjs';
 import { identityEnabled } from '../src/identities.mjs';
 
 const proof = worker => ({ worker_id: worker.worker_id, worker_token: worker.worker_token });
@@ -47,6 +48,33 @@ test('ordinary Capy feedback reaches only its exact owner, is signed, and never 
   assert.equal((await env.DB.prepare('SELECT COUNT(*) AS n FROM crew_jobs').first()).n, 0);
   await tickWorkFeedback(conn.resolved);
   assert.equal(f.callbacks.filter(x => x.body.name === CREW_EVENT).length, 1);
+});
+
+test('one schedule shares the crew backfill limit and delivers tasks and feedback to separate profiles', async t => {
+  const { env, f, a } = await setup(t);
+  const kiwi = await connection(env, 'kiwi_crew'), lead = await kiwi.worker('Lead'), peer = await kiwi.worker('Peer');
+  await subscribe(kiwi, lead, 'lead');
+  const now = Date.now(), db = env.DB.raw;
+  // 65 retained results need two passes even with three enabled profiles.
+  const insert = db.prepare(`INSERT INTO crew_jobs
+    (id,grant_id,requester_worker_id,target_worker_id,request_key,request_hash,prompt,state,created_at,expires_at,updated_at,terminal_at)
+    VALUES (?,?,?,?,?,'hash','task','completed',?,?,?,?)`);
+  for (let i = 0; i < 65; i++) insert.run('job_' + i, kiwi.grant, lead.worker_id, peer.worker_id, 'key_' + i, now, now + 60_000, now, now);
+  const run = async () => {
+    const waits = [];
+    await worker.scheduled({}, env, { waitUntil: promise => waits.push(promise) });
+    await Promise.all(waits);
+    return db.prepare('SELECT count(*) AS n FROM crew_deliveries').get().n;
+  };
+  assert.equal(await run(), 64);
+  assert.deepEqual(db.prepare("SELECT identity_id FROM state WHERE key='last_tick' ORDER BY identity_id").all().map(row => row.identity_id),
+    ['kiwi_crew', 'legacy', 'tundra_crew']);
+  const sent = f.callbacks.filter(c => c.body.name === CREW_EVENT);
+  assert.deepEqual(sent.filter(c => c.body.data.kind === 'work_feedback').map(c => c.body.data.worker_id), [a.worker_id]);
+  const results = sent.filter(c => c.body.data.kind === 'task_result');
+  assert.equal(results.length, 20);
+  assert.ok(results.every(c => c.body.data.worker_id === lead.worker_id && c.url.endsWith('/lead')));
+  assert.equal(await run(), 65);
 });
 
 test('subscription lapse holds feedback for its owner and explicit unsubscribe cancels pending delivery', async t => {

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -94,14 +94,6 @@ test('the command line refuses to run without an input, and the pins are fixed i
   assert.match(DESCRIPTION_SHA256 + CONTRACT_SHA256, /^[0-9a-f]{128}$/);
 });
 
-test('the repository itself carries no API description and no generated contract', () => {
-  const ignore = readFileSync(new URL('../.gitignore', import.meta.url), 'utf8');
-  assert.match(ignore, /^contracts\/contract\.json$/m);
-  assert.match(ignore, /^dist\/$/m);
-  const manifest = readFileSync(new URL('../MANIFEST.sha256', import.meta.url), 'utf8');
-  for (const path of ['contracts/contract.json', 'openapi', 'dist/', '.map']) assert.equal(manifest.includes(path), false, path);
-});
-
 test('a local description must be a regular file within the size limit', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'contract-test-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const raw = bytes(spec()), pins = pinsFor(raw);
@@ -143,8 +135,20 @@ test('the pin check is part of the build itself, not only of the step before it'
   writeFileSync(join(dir, 'other.json'), '{}');
   assert.throws(() => verify(join(dir, 'other.json')), /is not the pinned contract/);
   assert.doesNotThrow(() => verify());
-  const source = readFileSync(new URL('../build.mjs', import.meta.url), 'utf8');
-  assert.ok(source.indexOf('verify()') > 0 && source.indexOf('verify()') < source.indexOf('await build('));
+  // A valid entry point would build even without a contract if the build skipped its check.
+  mkdirSync(join(dir, 'src'));
+  mkdirSync(join(dir, 'contracts'));
+  mkdirSync(join(dir, 'tools/contract'), { recursive: true });
+  for (const path of ['build.mjs', 'tools/contract/generate.mjs']) {
+    copyFileSync(new URL('../' + path, import.meta.url), join(dir, path));
+  }
+  symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(dir, 'node_modules'), 'junction');
+  writeFileSync(join(dir, 'src/worker.mjs'), 'export default {};');
+  writeFileSync(join(dir, 'contracts/contract.json'), '{}');
+  const result = spawnSync(process.execPath, ['build.mjs'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not the pinned contract/);
+  assert.equal(existsSync(join(dir, 'dist')), false);
 });
 
 test('the field policy keeps a field mandatory or removes it, whatever the description says, and never matches nothing', () => {

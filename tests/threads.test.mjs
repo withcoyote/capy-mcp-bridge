@@ -135,6 +135,7 @@ test('a tag anywhere inside a link does not count, however the link is written; 
   await w.run();
   assert.equal(w.wakes().length, 0);
   const beside = [
+    '<[note](/1)@user_agent>', // The supported parser joins text on either side of markup.
     '[note] ' + TAG + ' (see above)',
     '[page](https://example.com/a_(b)) ' + TAG,
     TAG + ' [page](/a\\)b) and [x',
@@ -301,6 +302,35 @@ async function long(t, respond) {
   w.found = () => w.wakes().flatMap(e => e.data.mentions.map(m => m.messageId));
   return w;
 }
+
+test('a cursor cycle leaves history incomplete, checks recent tags and retries from the last page', async t => {
+  const w = await long(t), requests = [];
+  const recent = w.say(TAG + ' recent', { id: w.at(Date.now() + 30_000, 1) });
+  const later = w.say(TAG + ' on the next history page');
+  const state = key => w.env.DB.raw.prepare('SELECT value FROM state WHERE key=?').get(key)?.value;
+  w.capy.fail = url => {
+    const after = url.searchParams.get('after');
+    requests.push(after);
+    if (!after || after === 'B') return Response.json({ items: [], cursor: 'A' });
+    if (after === 'A') return Response.json({ items: [], cursor: 'B' });
+    return Response.json({ items: [recent], cursor: 'A' });
+  };
+  await w.run();
+  assert.deepEqual(requests.slice(0, 3), [null, 'A', 'B']);
+  assert.equal(requests.length, 4);
+  assert.match(requests[3], /0{16}$/);
+  const watch = w.env.DB.raw.prepare('SELECT cursor, baselined FROM watches').get();
+  assert.deepEqual([watch.cursor, watch.baselined, JSON.parse(state('last_scan')).result, state('last_ok_scan')],
+    ['B', 0, 'scan_incomplete', undefined]);
+  assert.deepEqual(w.found(), [recent.id]);
+  w.capy.fail = url => {
+    requests.push(url.searchParams.get('after'));
+    return Response.json({ items: [later, recent], cursor: null });
+  };
+  await w.run();
+  assert.deepEqual(requests.slice(4), ['B']);
+  assert.deepEqual([w.found(), await w.status(), JSON.parse(state('last_scan')).result], [[recent.id, later.id], 'watching', 'ok']);
+});
 
 test('a tag made while a long thread is still being caught up wakes on the next run, and once', async t => {
   const w = await long(t);

@@ -4,16 +4,19 @@ Thanks for looking. This is a small project with one maintainer, so please open 
 
 ## Working on it
 
+Use Node 22.13 or newer and a Git checkout. Follow [INSTALL.md](INSTALL.md) to obtain the reviewed API description, then run the checks locally.
+
 ```sh
-npm ci
-npm run contract -- --openapi /path/to/openapi.json   # once; see INSTALL.md
-npm test            # the whole suite, about ten seconds
-npm run test:serial # the same, one file at a time
-npm run build
-node --test tools/contract-audit/audit.test.mjs
+npm ci --ignore-scripts
+npm run contract -- --openapi /private/reviewed.json
+npm run verify
 ```
 
-Node 22.13 or newer. This project has no install, test or build hook that downloads anything. Dependencies such as esbuild do have install scripts of their own; `npm ci --ignore-scripts` skips them and everything here still works.
+`npm run verify` checks the tracked file list and SHA-256 hashes, runs `npm test` and builds the Worker. For changes, review the diff, stage new files and deletions, run `npm run manifest`, inspect and stage `MANIFEST.sha256`, then run `npm run verify` again. The manifest hashes the working files named by Git's index, including tracked dotfiles. It cannot authenticate the publisher.
+
+Both `npm test` and `npm run test:serial` include the [contract audit](tools/contract-audit/README.md). The latter runs one file at a time. Tests and builds require the verified local contract and never fetch it automatically. To work on the audit alone, run `npm run test:audit` with synthetic fixtures and no contract. This covers only the audit.
+
+From a source archive without Git metadata, check `shasum -a 256 -c MANIFEST.sha256` before installation. After generating the contract run `npm test` and `npm run build`. The two Git-specific provenance tests are skipped in an archive.
 
 ## What a change needs
 

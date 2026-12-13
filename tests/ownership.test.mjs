@@ -1,39 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { environment } from './d1.mjs';
-import { registerCrewWorker } from '../src/crew.mjs';
-import { resolveIdentityEnvironment } from '../src/identities.mjs';
+import { ownershipFixture, PROJECT } from './ownership-fixtures.mjs';
 import { OwnershipError, claimOwnership, ownershipRecord, ownershipStatus, ownershipTools,
   offerOwnershipHandoff, acceptOwnershipHandoff, cancelOwnershipHandoff, reserveOwnedMutation,
   dispatchOwnedMutation, cancelAdmittedMutation, reconcileOwnedMutation,
   runOwnedMutation } from '../src/ownership.mjs';
 
-const ITEM = { kind: 'issue', id: 'issue_one', project_id: 'project_shared', ref: 'BASE-50' };
-const OTHER = { kind: 'thread', id: 'thread_other', project_id: 'project_shared' };
+const ITEM = { kind: 'issue', id: 'issue_one', project_id: PROJECT, ref: 'BASE-50' };
+const OTHER = { kind: 'thread', id: 'thread_other', project_id: PROJECT };
 const resolve = async () => ITEM;
 const descriptor = (request_id = 'request_one', body = 'synthetic body') => ({ request_id, operation: 'issues.comment', input: { body } });
 const rejected = (promise, reason) => assert.rejects(promise, error => error instanceof OwnershipError && (!reason || error.reason === reason));
 const proof = (worker, epoch = 1) => ({ worker_id: worker.worker_id, worker_token: worker.worker_token, epoch });
-async function fixture(t) {
-  const root = { ...environment(), DOT_ROUTING_ENABLED: 'true', OWNERSHIP_ENABLED: 'true', OWNERSHIP_NAMESPACE: 'capy_org_fixture',
-    CHATGPT_CAPY_KEY: 'chatgpt_fixture_key', TUNDRA_CAPY_KEY: 'tundra_fixture_key',
-    BRIDGE_IDENTITIES_JSON: JSON.stringify({
-      chatgpt: { name: 'ChatGPT', credential_binding: 'CHATGPT_CAPY_KEY', actor_id: 'actor_chatgpt', target: 'tundra', project_ids: ['project_shared'], enabled: true },
-      tundra: { name: 'Tundra', credential_binding: 'TUNDRA_CAPY_KEY', actor_id: 'actor_tundra', target: 'tundra', project_ids: ['project_shared'], enabled: true },
-    }) };
-  t.after(() => root.DB.raw.close());
-  const at = Date.now();
-  for (const id of ['chatgpt', 'tundra']) {
-    root.DB.raw.prepare('INSERT INTO oauth_clients VALUES(?,?,?)').run('client_' + id, '["https://chatgpt.com/connector_platform_oauth_redirect"]', at);
-    root.DB.raw.prepare('INSERT INTO oauth_tokens VALUES(?,?,?,?,?,?)').run('hash_' + id, 'access', 'client_' + id, 'grant_' + id, at, at + 86400000);
-    root.DB.raw.prepare('INSERT INTO oauth_grant_identities VALUES(?,?,?)').run('grant_' + id, id, at);
-  }
-  const a = await resolveIdentityEnvironment(root, 'grant_chatgpt'), b = await resolveIdentityEnvironment(root, 'grant_tundra');
-  const wa = await registerCrewWorker(a, 'grant_chatgpt', { name: 'Orchestrator' });
-  const wb = await registerCrewWorker(b, 'grant_tundra', { name: 'Tundra' });
-  return { root, a, b, wa, wb, pa: proof(wa), pb: proof(wb), ga: 'grant_chatgpt', gb: 'grant_tundra' };
-}
+const fixture = t => ownershipFixture(t, proof);
 const own = f => claimOwnership(f.a, f.ga, f.pa, ITEM);
 const offer = (f, request_id = 'handoff_one') => offerOwnershipHandoff(f.a, f.ga, f.pa, ITEM,
   { request_id, target_identity_id: 'tundra', target_worker_id: f.wb.worker_id });

@@ -281,24 +281,35 @@ test('the schedule clears expired subscriptions, sign-ins, tokens and old delive
   for (const table of ['subscriptions', 'oauth_tokens', 'oauth_requests', 'deliveries']) assert.equal(count(env, table), 0, table);
 });
 
-test('logs how each MCP request was answered, using only fixed labels, numbers and fingerprints', async t => {
+test('MCP logs one redacted outcome without cloning valid requests or reading back responses', async t => {
   const { env, access } = await connected();
   fakeChatGPT(t);
   const lines = [];
   t.mock.method(console, 'log', line => lines.push(line));
+  const requests = t.mock.method(Request.prototype, 'clone'), responses = t.mock.method(Response.prototype, 'clone');
   await rpc(env, access, 'tools/list');
   await rpc(env, access, 'events/subscribe', subscription({ name: 'capy.proof.tick' }));
   await rpc(env, access, 'events/subscribe', subscription());
+  await rpc(env, access, 'tools/call', { name: 'bridge_thread_watch_list', arguments: {} });
   const leak = 'whsec_' + 'S'.repeat(40);
+  await rpc(env, access, 'tools/call', { name: leak, arguments: { private: leak } });
+  const malformed = await rpc(env, access, 'tools/call', {});
+  assert.equal(malformed.body.error.code, -32602);
   await call(env, '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + access, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': leak },
     body: JSON.stringify({ jsonrpc: '2.0', id: leak, method: leak, params: {} }) });
-  const rows = lines.map(l => JSON.parse(l)).filter(r => r.event === 'mcp');
-  assert.deepEqual(rows.slice(0, 3).map(r => [r.method, r.content_type, r.answered, r.error_code ?? null, r.error_reason ?? null]), [
-    ['tools/list', 'json', 'result', null, null],
-    ['events/subscribe', 'json', 'error', -32602, 'unknown_event'],
-    ['events/subscribe', 'json', 'result', null, null],
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(responses.mock.callCount(), 0);
+  const rows = lines.map(line => JSON.parse(line));
+  assert.deepEqual(rows.slice(0, 6), [
+    { event: 'mcp', method: 'tools/list', status: 200, content_type: 'json' },
+    { event: 'mcp', method: 'events/subscribe', status: 200, content_type: 'json', error_code: -32602, error_reason: 'unknown_event' },
+    { event: 'mcp', method: 'events/subscribe', status: 200, content_type: 'json' },
+    { event: 'tool', tool: 'bridge_thread_watch_list', ok: true },
+    { event: 'mcp', method: 'tools/call', status: 200, content_type: 'json', error_code: -32602, error_reason: 'unknown_tool' },
+    { event: 'mcp', method: 'tools/call', status: 200, content_type: 'json' },
   ]);
-  for (const r of rows.slice(0, 3)) { assert.match(r.request_id, /^[0-9a-f]{12}$/); assert.equal(r.request_id, r.response_id); }
-  assert.equal(rows[3].method, 'other');
+  assert.equal(rows.length, 7);
+  assert.equal(rows[6].method, 'other');
+  assert.deepEqual(Object.keys(rows[6]).sort(), ['content_type', 'event', 'method', 'status']);
   for (const secret of [access, SECRET, CALLBACK, leak]) assert.equal(lines.join('\n').includes(secret), false);
 });

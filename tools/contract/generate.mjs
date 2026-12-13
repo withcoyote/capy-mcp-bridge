@@ -14,15 +14,16 @@
 // and writes nothing.
 import { createHash } from 'node:crypto';
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const SOURCE = 'https://docs.capy.ai/openapi.json', CHECKED = '2026-12-12';
-export const DESCRIPTION_SHA256 = '4d118cf932eb8da55b10c64e81b6811e3a304c7b8fc5d3cb41a0126b41a2ee94';
-export const CONTRACT_SHA256 = '8ff72e6cb26d67f6f34457452e751827c6e0b98d8d9ea5670cc98452e2ca96b8';
+export const SOURCE = 'https://docs.capy.ai/openapi.json', CHECKED = '2026-12-13';
+export const DESCRIPTION_SHA256 = '104ffdaabad112fa1faae36f9b2dbe56d9b699caec7dd40046925128c4f77780';
+export const CONTRACT_SHA256 = 'af4e49f2b34fa6cc172165049dad124bafc5d2310658cbb4fd5ec36f61202d12';
 const MAX_BYTES = 4 * 1024 * 1024, FETCH_MS = 30_000;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-const METHODS = new Set(['get', 'post', 'patch', 'put', 'delete']);
+export const METHODS = new Set(['get', 'post', 'patch', 'put', 'delete']);
 // Two patterns in the description are ambiguous to some validators and are replaced by equivalent safe ones.
 // They are recognised by hash, so this file does not carry them.
 const SAFE_PATTERNS = {
@@ -178,8 +179,18 @@ export function writeContract(text, target = TARGET) {
   } catch { rmSync(temporary, { force: true }); fail('Could not write contracts/contract.json. Nothing was left behind.'); }
 }
 
-// Returns the contract text, or throws ContractError. Writes nothing itself.
-export async function build({ openapi, policy, fields, fetcher, pins = { description: DESCRIPTION_SHA256, contract: CONTRACT_SHA256 } }) {
+// Returns the contract text, or throws ContractError. An optional private archive is written only after
+// both pins pass. Existing files are never replaced; ordinary builds perform no writes here.
+export async function build({ openapi, policy, fields, fetcher, saveOpenapi, pins = { description: DESCRIPTION_SHA256, contract: CONTRACT_SHA256 } }) {
+  if (saveOpenapi && (!fetcher || openapi)) fail('--save-openapi requires --fetch. Nothing was written.');
+  if (saveOpenapi) {
+    let parent;
+    try { parent = realpathSync(dirname(resolve(saveOpenapi))); }
+    catch { fail('Could not save the API description. Choose a new file in an existing private folder. Nothing was written.'); }
+    const fromRoot = relative(realpathSync(fileURLToPath(new URL('../../', import.meta.url))), parent);
+    if (fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot)) fail('--save-openapi must be outside this checkout. Nothing was written.');
+    saveOpenapi = join(parent, basename(saveOpenapi));
+  }
   let raw;
   if (openapi) raw = readLocal(openapi);
   else if (fetcher) raw = await download(fetcher);
@@ -191,18 +202,31 @@ export async function build({ openapi, policy, fields, fetcher, pins = { descrip
   }
   const text = generate(raw, policy, CHECKED, fields);
   if (sha256(text) !== pins.contract) fail(`The generated contract is not the pinned one (expected SHA-256 ${pins.contract}, got ${sha256(text)}). Nothing was written.`);
+  if (saveOpenapi) {
+    let handle;
+    try {
+      handle = openSync(saveOpenapi, 'wx', 0o600);
+      writeFileSync(handle, raw);
+    } catch {
+      if (handle !== undefined) { closeSync(handle); handle = undefined; rmSync(saveOpenapi, { force: true }); }
+      fail('Could not save the API description. Choose a new file in an existing private folder; existing files are never replaced. No contract was written.');
+    } finally { if (handle !== undefined) closeSync(handle); }
+  }
   return text;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2), at = args.indexOf('--openapi');
+  const args = process.argv.slice(2), at = args.indexOf('--openapi'), saveAt = args.indexOf('--save-openapi');
   try {
+    if (args.filter(arg => arg === '--save-openapi').length > 1) fail('Give --save-openapi only once.');
+    if (saveAt >= 0 && (!args[saveAt + 1] || args[saveAt + 1].startsWith('--'))) fail('--save-openapi needs a file.');
+    if (saveAt >= 0 && (!args.includes('--fetch') || at >= 0 || args.includes('--verify'))) fail('--save-openapi requires --fetch. Nothing was written.');
     if (args.includes('--verify')) {
       verify();
     } else {
       if (at >= 0 && !args[at + 1]) fail('--openapi needs a file.');
       if (at >= 0 && args.includes('--fetch')) fail('Give --openapi <file> or --fetch, not both.');
-      const text = await build({ openapi: at >= 0 ? args[at + 1] : undefined, fetcher: args.includes('--fetch') ? fetch : undefined, policy: readFileSync(new URL('../../contracts/policy.csv', import.meta.url), 'utf8'),
+      const text = await build({ openapi: at >= 0 ? args[at + 1] : undefined, fetcher: args.includes('--fetch') ? fetch : undefined, saveOpenapi: saveAt >= 0 ? args[saveAt + 1] : undefined, policy: readFileSync(new URL('../../contracts/policy.csv', import.meta.url), 'utf8'),
         fields: readFileSync(new URL('../../contracts/field-policy.csv', import.meta.url), 'utf8') });
       writeContract(text);
       console.log('contracts/contract.json written and verified: ' + CONTRACT_SHA256);

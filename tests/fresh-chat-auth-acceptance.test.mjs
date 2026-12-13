@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setDatabaseClock } from './d1.mjs';
 import { identityEnvironment, fakeIdentityCapy, HOME } from './identity-fixtures.mjs';
-import { call, tokens } from './helpers.mjs';
+import { rpc, tokens } from './helpers.mjs';
 
 const FLAG = 'CREW_CONNECTION_DELEGATION_ENABLED';
 const ACK = 'allow_this_connection_to_act_as_this_worker';
@@ -40,22 +40,12 @@ const publicState = env => ({ workers: workers(env), jobs: jobs(env), approvals:
 function client(env, access, session) {
   const requests = [];
   async function request(method, params = {}) {
-    const metadata = {
-      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientCapabilities': {},
-      'io.modelcontextprotocol/clientInfo': { name: 'synthetic-fresh-context', version: '1' },
-      ...(session === undefined ? {} : { 'openai/session': session }),
-    };
     if (method === 'tools/call') requests.push({ name: params.name, argument_names: Object.keys(params.arguments ?? {}).sort() });
-    const response = await call(env, '/mcp', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-        Authorization: 'Bearer ' + access, 'mcp-protocol-version': '2026-07-28', 'mcp-method': method,
-        ...(method === 'tools/call' ? { 'mcp-name': params.name } : {}) },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: metadata } }),
+    const { status, body } = await rpc(env, access, method, params, {
+      'io.modelcontextprotocol/clientInfo': { name: 'synthetic-fresh-context', version: '1' }, 'openai/session': session,
     });
-    assert.equal(response.status, 200, 'synthetic OAuth connection must reach MCP dispatch');
-    return response.json();
+    assert.equal(status, 200, 'synthetic OAuth connection must reach MCP dispatch');
+    return body;
   }
   return {
     requests,
