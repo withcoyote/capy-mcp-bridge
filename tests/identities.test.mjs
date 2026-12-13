@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { environment } from './d1.mjs';
-import { approvedCode, call, ORIGIN, REDIRECT, signIn } from './helpers.mjs';
+import { approvedCode, bodyOnRead, call, ORIGIN, REDIRECT, rpc, rpcRequest, signIn } from './helpers.mjs';
 import { allIdentityEnvironments, approveIdentity, identityEnabled, identityId, projectAllowed,
   resolveIdentityEnvironment, resolveProfile } from '../src/identities.mjs';
 import { grantOf } from '../src/oauth.mjs';
@@ -192,9 +192,16 @@ test('an approval that names a request approves only that request, in the write 
   assert.equal(env.DB.raw.prepare('SELECT approved FROM oauth_requests WHERE id=?').get(other.request).approved, 0);
 });
 
-test('approval failure rolls back identity binding and approval together', async () => {
+test('a pending sign-in with a prior binding may be approved only for that identity', async () => {
   const env = configured(), request = await signIn(env);
-  env.DB.raw.exec("CREATE TRIGGER fail_approval BEFORE UPDATE OF approved ON oauth_requests BEGIN SELECT RAISE(ABORT,'approval_failed'); END");
+  env.DB.raw.prepare('INSERT INTO oauth_grant_identities VALUES (?, ?, ?)').run(request.request, 'kiwi', Date.now());
+  assert.equal(await approveIdentity(env, request.pairing, 'legacy'), false);
+  assert.equal(await approveIdentity(env, request.pairing, 'kiwi'), true);
+});
+
+test('a binding failure rolls back the approval in the same transaction', async () => {
+  const env = configured(), request = await signIn(env);
+  env.DB.raw.exec("CREATE TRIGGER fail_approval BEFORE INSERT ON oauth_grant_identities BEGIN SELECT RAISE(ABORT,'approval_failed'); END");
   await assert.rejects(approveIdentity(env, request.pairing, 'kiwi'), /approval_failed/);
   assert.equal(env.DB.raw.prepare('SELECT approved FROM oauth_requests WHERE id=?').get(request.request).approved, 0);
   assert.equal(env.DB.raw.prepare('SELECT count(*) n FROM oauth_grant_identities').get().n, 0);
@@ -313,10 +320,49 @@ test('MCP rechecks the same bearer, immutable binding and current settings acros
       if (++reads === after) mutate(env);
       return row;
     } }) });
-    const connection = await grantOf(new Request(ORIGIN + '/mcp', { headers: { Authorization: 'Bearer ' + body.access_token } }), env);
+    const response = await rpc(env, body.access_token, 'tools/list');
     assert.equal(reads, 2, label);
-    assert.equal(connection?.grant ?? null, after ? null : s.request, label);
+    assert.equal(response.status, after ? 401 : 200, label);
     assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM oauth_tokens WHERE kind='refresh' AND expires_at>?").get(now).n, 1, label);
+    env.DB.raw.close();
+  }
+});
+
+test('MCP rejects invalid bearers and paused clients before reading the request body', async () => {
+  const env = configured(), s = await approvedCode(env, 'kiwi'), { access_token } = await (await exchange(env, s)).json();
+  let reads = 0;
+  const send = token => call(env, '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + token },
+    ...bodyOnRead('{}', () => reads++) });
+  assert.equal((await send('x'.repeat(43))).status, 401);
+  env.OAUTH_CLIENTS = 'claude';
+  assert.equal((await send(access_token)).status, 401);
+  assert.equal(reads, 0);
+});
+
+test('MCP rechecks access after the body arrives, before local or upstream tools run', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const upstream = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [] }));
+  for (const [label, mutate, name = 'capy_projects_list'] of [
+    ['access expired while refresh remains live', () => { now += 3_600_000; }],
+    ['access revoked', env => env.DB.raw.exec("DELETE FROM oauth_tokens WHERE kind='access'"), 'bridge_thread_watch_list'],
+    ['original deadline passed', env => {
+      now += 3_600_000;
+      env.DB.raw.prepare("UPDATE oauth_tokens SET expires_at=? WHERE kind='access'").run(now + 1000);
+    }],
+    ['client paused', env => { env.OAUTH_CLIENTS = 'claude'; }],
+    ['credential rotated', env => { env.CAPY_KIWI_API_KEY = 'rotated_test'; }],
+    ['profile narrowed', env => change(env, entries => { entries.kiwi.project_ids = [HARBOR]; })],
+    ['client changed', env => {
+      env.OAUTH_CLIENTS = 'chatgpt,claude';
+      env.DB.raw.prepare('UPDATE oauth_clients SET redirect_uris=?').run(JSON.stringify(['https://claude.ai/api/mcp/auth_callback']));
+    }],
+  ]) {
+    const env = configured(), s = await approvedCode(env, 'kiwi'), { access_token } = await (await exchange(env, s)).json();
+    const request = rpcRequest(access_token, 'tools/call', { name, arguments: {} });
+    const response = await call(env, '/mcp', { ...request, ...bodyOnRead(request.body, () => mutate(env)) });
+    assert.equal(response.status, 401, label);
+    assert.equal(upstream.mock.callCount(), 0, label);
     env.DB.raw.close();
   }
 });

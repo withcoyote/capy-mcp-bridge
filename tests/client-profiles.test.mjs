@@ -39,6 +39,25 @@ test('Claude uses OAuth and ordinary tools in both protocol eras, with no OpenAI
   assert.ok((await rpc(env, access, 'events/list')).body.error);
 });
 
+test('a mixed legacy batch keeps a redacted transport summary alongside dispatched tool logs', async t => {
+  const env = { ...environment(), OAUTH_CLIENTS: 'claude' };
+  const access = (await tokens(env, 'v'.repeat(50), CLAUDE)).body.access_token;
+  const logs = [];
+  t.mock.method(console, 'log', line => logs.push(JSON.parse(line)));
+  const response = await call(env, '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + access,
+    'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify([
+    { jsonrpc: '2.0', id: 'private_id', method: 'tools/call', params: { name: 'bridge_thread_watch_list' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'private_name', arguments: { input: 'private_text' } } },
+  ]) });
+  const replies = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  assert.ok(replies.some(reply => reply.result));
+  assert.ok(replies.some(reply => reply.error?.code === -32602));
+  assert.deepEqual(logs.sort((a, b) => a.event.localeCompare(b.event)), [
+    { event: 'mcp', method: 'batch', status: 200, content_type: 'stream' },
+    { event: 'tool', tool: 'bridge_thread_watch_list', ok: true },
+  ]);
+});
+
 test('MCP rejects untrusted browser Origins and keeps ChatGPT protocol policy', async () => {
   const env = environment(), access = (await tokens(env)).body.access_token;
   for (const origin of ['null', 'http://chatgpt.com', 'https://chatgpt.com:444', 'https://claude.ai', 'https://evil.example']) {

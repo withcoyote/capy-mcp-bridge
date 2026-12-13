@@ -4,6 +4,7 @@ import { z } from 'zod';
 import pkg from '../package.json' with { type: 'json' };
 import { definitions, Refused, status, subscribe, unsubscribe } from './events.mjs';
 import { boundedText } from './crypto.mjs';
+import { unauthorized } from './oauth.mjs';
 import { CapyError } from './capy.mjs';
 import { capyTools, failure, offered } from './capytools.mjs';
 import { addWatch, removeWatch, watches } from './threads.mjs';
@@ -121,7 +122,7 @@ function server(env, grant, client, ctx, diagnostic) {
 const MAX_BODY = 1_500_000;
 const METHODS = new Set(['server/discover', 'tools/list', 'tools/call', 'events/list', 'events/subscribe', 'events/unsubscribe', 'ping']);
 
-export async function handleMcp(request, { identity: env, grant, client }, ctx) {
+export async function handleMcp(request, { identity: env, grant, client, recheck }, ctx) {
   // Server-to-server MCP normally has no Origin. If a browser supplies it, validate it exactly.
   const origin = request.headers.get('Origin');
   const allowedOrigins = [new URL(request.url).origin, ...(client === 'claude' ? ['https://claude.ai'] : client === 'chatgpt' ? ['https://chatgpt.com'] : [])];
@@ -129,6 +130,7 @@ export async function handleMcp(request, { identity: env, grant, client }, ctx) 
   // Supplying parsedBody bypasses the SDK reader, so enforce the raw limit first.
   const text = await boundedText(request, MAX_BODY);
   if (text === null) return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request too large' } }, { status: 413 });
+  if (!await recheck()) return unauthorized(request);
   // Decoding malformed UTF-8 can expand a body when re-encoded. Leave that exceptional
   // oversize case and malformed or empty JSON to the SDK for its protocol-specific errors.
   const expanded = text.length > MAX_BODY / 3 && text.includes('\uFFFD') && new TextEncoder().encode(text).byteLength > MAX_BODY;
@@ -145,9 +147,13 @@ export async function handleMcp(request, { identity: env, grant, client }, ctx) 
   response.headers.set('Cache-Control', 'private, no-store');
   // The dispatcher logs tool outcomes. Other requests include transport metadata.
   // Never clone the response or log caller-supplied IDs, names or error text.
-  if (!diagnostic.toolDispatched) {
+  // A legacy batch can include refusals alongside dispatched tools. No individual
+  // tool's outcome describes the entire batch.
+  const batch = Array.isArray(parsedBody);
+  if (batch || !diagnostic.toolDispatched) {
     const type = response.headers.get('Content-Type') ?? '';
-    console.log(JSON.stringify({ ...diagnostic, status: response.status,
+    const summary = batch ? { event: 'mcp', method: 'batch' } : diagnostic;
+    console.log(JSON.stringify({ ...summary, status: response.status,
       content_type: type.startsWith('application/json') ? 'json' : type.startsWith('text/event-stream') ? 'stream' : 'other' }));
   }
   return response;

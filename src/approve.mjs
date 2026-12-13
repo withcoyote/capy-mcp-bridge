@@ -47,20 +47,27 @@ async function accessKey(env, kid, now) {
   return fresh(held) ? held.keys.get(kid) : undefined;
 }
 
-export async function isOwner(request, env, now = Date.now()) {
-  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.OWNER_EMAIL) return false;
+async function ownerExpiry(request, env, now) {
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.OWNER_EMAIL) return null;
   const token = request.headers.get('Cf-Access-Jwt-Assertion') ?? '', parts = token.split('.');
-  if (token.length > 8192 || parts.length !== 3) return false;
+  if (token.length > 8192 || parts.length !== 3) return null;
   try {
     const header = object(parts[0]), claims = object(parts[1]);
-    const key = header.alg === 'RS256' && await accessKey(env, header.kid, now);
-    if (!key || !await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, bytes(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]))) return false;
+    const started = now ?? Date.now();
+    const key = header.alg === 'RS256' && await accessKey(env, header.kid, started);
+    if (!key || !await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, bytes(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]))) return null;
     // exp is required; nbf and iat are checked when present. All must be numbers, with a minute's allowance for clocks.
     const from = [claims.nbf, claims.iat].filter(value => value !== undefined);
-    if (!Number.isFinite(claims.exp) || claims.exp * 1000 <= now || !from.every(value => Number.isFinite(value) && value * 1000 <= now + SKEW_MS)) return false;
+    const expiry = claims.exp * 1000;
+    if (!Number.isFinite(claims.exp) || !Number.isFinite(expiry) || expiry <= (now ?? Date.now()) ||
+        !from.every(value => Number.isFinite(value) && value * 1000 <= started + SKEW_MS)) return null;
     return claims.iss === env.ACCESS_TEAM_DOMAIN && [].concat(claims.aud).includes(env.ACCESS_AUD) &&
-      typeof claims.email === 'string' && claims.email.toLowerCase() === env.OWNER_EMAIL.toLowerCase();
-  } catch { return false; }
+      typeof claims.email === 'string' && claims.email.toLowerCase() === env.OWNER_EMAIL.toLowerCase() ? expiry : null;
+  } catch { return null; }
+}
+
+export async function isOwner(request, env, now) {
+  return await ownerExpiry(request, env, now) !== null;
 }
 
 const escape = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
@@ -123,12 +130,15 @@ async function review(env, row, code, id, profile, now) {
   return response;
 }
 
-export async function approve(request, env, now = Date.now()) {
-  if (!await isOwner(request, env, now)) return refused();
+export async function approve(request, env, now) {
+  const clock = () => now ?? Date.now();
+  const ownerUntil = await ownerExpiry(request, env, now);
+  if (ownerUntil === null) return refused();
   if (request.method === 'GET') return form(env, 'Approve a connection', ['Enter the pairing code shown in the app and check which Capy account this connection may use. The next page shows the app and address behind the code before anything is approved. Approve only a connection you started yourself.']);
   // A form posted from another site would carry the owner's login with it, so only this page's own form counts.
   if (request.headers.get('Origin') !== new URL(request.url).origin) { console.log(JSON.stringify({ event: 'approval', refused: 'origin' })); return refused(); }
   const body = await boundedText(request, 2048);
+  if (ownerUntil <= clock()) return refused();
   if (body === null) return form(env, 'Approval request too large', ['Enter the pairing code and check the connection profile.'], 413);
   const fields = new URLSearchParams(body);
   const code = (fields.get('code') ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -138,12 +148,19 @@ export async function approve(request, env, now = Date.now()) {
   const profile = fields.getAll('identity_id').length <= 1 && resolveProfile(env, id);
   if (!profile) return form(env, 'Connection profile unavailable', ['Choose a configured, enabled connection profile.'], 400);
   const missing = () => form(env, 'No connection is waiting with that code', ['Check the code in the app window. A code stops working after ten minutes.']);
-  const row = code.length === 8 && await pending(env, code, now);
+  const row = code.length === 8 && await pending(env, code, clock());
+  if (ownerUntil <= clock()) return refused();
   if (!row) return missing();
+  // Recheck the owner after the body and pending-request lookup, immediately before approval.
+  const confirming = fields.getAll('confirm').length === 1 && fields.get('confirm') === row.id;
+  if (confirming && !await isOwner(request, env, now)) return refused();
   if (!admitted(env, row)) return form(env, 'This bridge no longer admits that app', ['The app or address behind this code is not in this bridge\'s settings any more, so the sign-in cannot be approved. Nothing was approved.'], 409);
   // A confirmation counts only for the very request the owner was shown.
-  if (fields.getAll('confirm').length !== 1 || fields.get('confirm') !== row.id) return review(env, row, code, id, profile, now);
-  const approved = await approveIdentity(env, code, id, now, row.id);
+  if (!confirming) {
+    const response = await review(env, row, code, id, profile, clock());
+    return ownerUntil > clock() ? response : refused();
+  }
+  const approved = await approveIdentity(env, code, id, clock(), row.id, ownerUntil);
   console.log(JSON.stringify({ event: 'approval', approved }));
   return approved ? page('Approved', ['This connection uses ' + escape(profile.name) + '. The app window continues by itself within a few seconds.']) : missing();
 }

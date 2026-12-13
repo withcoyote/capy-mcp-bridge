@@ -54,7 +54,10 @@ export default {
     const maintenance = {}, now = Date.now();
     ctx.waitUntil(Promise.allSettled(allIdentityEnvironments(env).map(async (identity, index) => {
       await tick(identity, now, { expireOAuth: index === 0 });
-      if (identity.DOT_ROUTING_ENABLED === 'true') await tickCrew(identity, Date.now(), maintenance);
+      if (identity.DOT_ROUTING_ENABLED === 'true') {
+        try { await tickCrew(identity, Date.now(), maintenance); }
+        catch { console.error(JSON.stringify({ event: 'crew_tick_failed' })); }
+      }
       if (identity.OWNERSHIP_ENABLED === 'true') await tickWorkFeedback(identity, maintenance);
     })).then(results => {
       for (const result of results) if (result.status === 'rejected') console.error(JSON.stringify({ event: 'identity_tick_failed' }));

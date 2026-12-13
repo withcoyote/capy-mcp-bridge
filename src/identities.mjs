@@ -165,25 +165,30 @@ export function environmentForGrantIdentity(env, id) {
   return profile ? environmentForProfile(root, entries, profile) : null;
 }
 
+const SQL_NOW = "(CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER))";
+
 // Called only after owner authentication (or by an operator's explicit database workflow). The
 // browser requesting authorization cannot create or choose this immutable mapping.
 // The owner's page also names the request it showed: the write then approves that request and no other, even
 // if the code came to stand for a different one in between.
-export async function approveIdentity(env, pairingCode, id, now = Date.now(), requestId = null) {
+export async function approveIdentity(env, pairingCode, id, now = Date.now(), requestId = null, ownerUntil = Number.MAX_SAFE_INTEGER) {
   if (!resolveProfile(env, id)) return false;
   const root = source(env);
-  const [, , approved] = await root.DB.batch([
+  const [, approved] = await root.DB.batch([
     root.DB.prepare('DELETE FROM oauth_grant_identities WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = oauth_grant_identities.grant_id) ' +
       'AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.id = oauth_grant_identities.grant_id) ' +
       'AND NOT EXISTS (SELECT 1 FROM oauth_spent_refresh s WHERE s.grant_id = oauth_grant_identities.grant_id)'),
-    root.DB.prepare('INSERT OR IGNORE INTO oauth_grant_identities (grant_id, identity_id, approved_at) ' +
-      'SELECT id, ?, ? FROM oauth_requests WHERE pairing_code = ? AND approved = 0 AND code_hash IS NULL AND expires_at > ? ' +
-      'AND (? IS NULL OR id = ?) AND (SELECT count(*) FROM oauth_grant_identities) < ?')
-      .bind(id, now, pairingCode, now, requestId, requestId, MAX_GRANTS),
-    root.DB.prepare('UPDATE oauth_requests SET approved = 1 WHERE pairing_code = ? AND approved = 0 AND code_hash IS NULL AND expires_at > ? ' +
-      'AND (? IS NULL OR id = ?) ' +
-      'AND EXISTS (SELECT 1 FROM oauth_grant_identities gi WHERE gi.grant_id = oauth_requests.id AND gi.identity_id = ?)')
-      .bind(pairingCode, now, requestId, requestId, id),
+    // Decide once at write time. An existing mapping must match. A new mapping needs
+    // space under the cap and may be inserted only by the transaction that won the update.
+    root.DB.prepare(`UPDATE oauth_requests SET approved = 1
+      WHERE pairing_code = ? AND approved = 0 AND code_hash IS NULL AND (? IS NULL OR id = ?)
+        AND MIN(expires_at, ?) > MAX(?, ${SQL_NOW})
+        AND COALESCE((SELECT identity_id = ? FROM oauth_grant_identities WHERE grant_id = oauth_requests.id),
+                     (SELECT count(*) FROM oauth_grant_identities) < ?)`)
+      .bind(pairingCode, requestId, requestId, ownerUntil, now, id, MAX_GRANTS),
+    root.DB.prepare(`INSERT INTO oauth_grant_identities (grant_id, identity_id, approved_at)
+      SELECT id, ?, ? FROM oauth_requests WHERE pairing_code = ? AND approved = 1 AND changes() = 1
+      ON CONFLICT(grant_id) DO NOTHING`).bind(id, now, pairingCode),
   ]);
   return approved.meta.changes === 1;
 }

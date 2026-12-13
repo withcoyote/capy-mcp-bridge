@@ -8,6 +8,15 @@ export const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
 export const call = (env, path, init = {}) => worker.fetch(new Request(ORIGIN + path, init), env);
 export const challengeFor = verifier => createHash('sha256').update(verifier).digest('base64url');
 
+// Keep the body pending until its reader requests the first chunk.
+export function bodyOnRead(text, onRead) {
+  return { duplex: 'half', body: new ReadableStream({ pull(controller) {
+    onRead();
+    controller.enqueue(Buffer.from(text));
+    controller.close();
+  } }, { highWaterMark: 0 }) };
+}
+
 export async function registerClient(env, redirect = REDIRECT, ...otherRedirects) {
   return call(env, '/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [redirect, ...otherRedirects] }) });
 }
@@ -66,11 +75,15 @@ export async function legacyRpc(env, access, method, params = {}, origin) {
 }
 
 const META = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } };
-export async function rpc(env, access, method, params = {}, metadata = {}) {
+export function rpcRequest(access, method, params = {}, metadata = {}) {
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': method };
   if (access) headers.Authorization = 'Bearer ' + access;
   if (params.name && method === 'tools/call') headers['mcp-name'] = params.name;
-  const response = await call(env, '/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: { ...META, ...metadata } } }) });
+  return { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: { ...META, ...metadata } } }) };
+}
+
+export async function rpc(env, access, method, params, metadata) {
+  const response = await call(env, '/mcp', rpcRequest(access, method, params, metadata));
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
 
