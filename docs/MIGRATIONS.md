@@ -2,7 +2,7 @@
 
 ## New installs
 
-Run `schema.sql` once on an empty D1 database. It is the complete schema for v0.1. Nothing else needs applying.
+Run `schema.sql` once on an empty D1 database. It is the complete schema for this version, including the sign-in column below. Nothing else needs applying.
 
 ## Existing installations and retained SQL paths
 
@@ -13,8 +13,9 @@ Run `schema.sql` once on an empty D1 database. It is the complete schema for v0.
 | `migrations/0002-ownership.sql`, `migrations/0003-owned-creation.sql` | Compatibility copies of the two root ownership and creation fragments. The plan selects the root paths. Never apply both copies. |
 | `legacy-identities-schema.sql`, `oauth-hardening-schema.sql`, `chat-routing-schema.sql`, `crew-schema.sql`, `crew-events-schema.sql` | Historical fragments kept for installations that may reference those names. They are outside the ordered plan. |
 | `crew-connection-delegation-schema.sql` | Optional feature outside v0.1. Leave it unapplied on a standard installation. |
+| `migrations/0004-requested-identity.sql` | **Required** for this version on every database created before it, including one upgraded with the plan above. Adds the nullable `oauth_requests.requested_identity_id` column, which stores the connection a sign-in asked for on the sign-in page. Apply it once, before deploying this version: the previous Worker keeps working with the column added, but this version cannot start a sign-in without it. A second run fails with "duplicate column name" and changes nothing. |
 
-The [migration test](../tests/dot2-migration.test.mjs) applies the historical Dot 2 migration and the ordered plan to a synthetic database, checks retained records and compares table columns with a fresh install. [Legacy identity tests](../tests/legacy-identity-isolation.test.mjs) also check retained ciphertext. These checks cover specific upgrade sequences. They do not establish that every standalone fragment has been exercised or can be applied in arbitrary order.
+The [migration test](../tests/dot2-migration.test.mjs) applies the historical Dot 2 migration, the ordered plan and `0004-requested-identity.sql` to a synthetic database, checks retained records and compares table columns with a fresh install. [Legacy identity tests](../tests/legacy-identity-isolation.test.mjs) also check retained ciphertext. These checks cover specific upgrade sequences. They do not establish that every standalone fragment has been exercised or can be applied in arbitrary order.
 
 ## Upgrading an older database
 

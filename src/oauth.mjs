@@ -2,7 +2,7 @@
 // A sign-in is approved by pairing code, either on the owner's page behind Cloudflare Access (approve.mjs)
 // or by a row update that only someone with access to the Cloudflare account can make.
 import { b64url, boundedText, randomToken, sha256, sha256hex } from './crypto.mjs';
-import { environmentForGrantIdentity, identityEnabled, resolveProfile } from './identities.mjs';
+import { allIdentityEnvironments, environmentForGrantIdentity, identityEnabled, identityId, resolveProfile } from './identities.mjs';
 
 const MAX_CLIENTS = 10, MAX_PENDING = 5, UNUSED_CLIENT_MS = 10 * 60_000, MAX_BODY = 16384;
 const UNUSED = 'id NOT IN (SELECT client_id FROM oauth_tokens) AND id NOT IN (SELECT client_id FROM oauth_requests)';
@@ -149,8 +149,34 @@ export function privacyNotice(env) {
       : 'The operator has not published a privacy notice for this connector.');
 }
 
-const waiting = (request, env, id, code) => page('Waiting for the bridge owner',
-  [privacyNotice(env), 'Pairing code: <strong>' + code.slice(0, 4) + '-' + code.slice(4) + '</strong>',
+// A connection profile as the owner's page and the sign-in picker show it: its name and how far it reaches.
+const reach = profile => profile.CAPY_PROJECT_IDS === '*' ? 'all projects available to this account' : profile.CAPY_PROJECT_IDS.length + ' approved projects';
+export const profileLabel = profile => html(profile.BRIDGE_PROFILE_NAME) + ' — ' + reach(profile);
+
+// The sign-in asks which connection is wanted only where the operator configured several enabled profiles.
+// A legacy or single-profile install shows no choice and stores none, exactly as before.
+const choices = env => env.BRIDGE_IDENTITIES_JSON === undefined ? [] : allIdentityEnvironments(env);
+
+// The requesting browser is not trusted: its choice is only a request, stored with the pending sign-in and shown
+// to the owner, who still approves the connection and may give it another profile. The page is public, so it shows
+// each profile's name, nickname and reach, never its credential or the projects themselves.
+function picker(request, profiles, status = 200) {
+  const query = new URL(request.url).searchParams;
+  query.delete('profile');
+  const link = profile => { const next = new URLSearchParams(query); next.set('profile', identityId(profile)); return '/authorize?' + next; };
+  return page('Choose how to connect', [
+    ...(status === 200 ? [] : ['That connection is not available here. Choose one of these.']),
+    'This bridge can connect to Capy in more than one way. Choose the connection you want. Nothing is connected yet: the owner of this bridge still has to approve the sign-in.',
+    ...profiles.map(profile => '<a href="' + html(link(profile)) + '">' + html(profile.BRIDGE_PROFILE_NAME) + '</a>' +
+      (profile.BRIDGE_PROFILE_NICKNAME ? ' (' + html(profile.BRIDGE_PROFILE_NICKNAME) + ')' : '') + ' — ' + reach(profile)),
+    'If you are not sure which one to choose, ask the owner of this bridge.',
+  ], null, status);
+}
+
+const waiting = (request, env, id, code, requested) => page('Waiting for the bridge owner',
+  [privacyNotice(env),
+   ...(requested ? ['You asked to connect as <strong>' + html(requested.name) + '</strong>. The owner of this bridge sees this choice and decides which connection this sign-in gets.'] : []),
+   'Pairing code: <strong>' + code.slice(0, 4) + '-' + code.slice(4) + '</strong>',
    (env.ACCESS_AUD ? 'The owner of this bridge approves this code at ' + issuer(request) + '/approve. ' : 'Give this code to the owner of this bridge. ') +
      'This page continues by itself once the owner approves it, and stops working after ten minutes.'],
   '/authorize/continue?request=' + id);
@@ -167,6 +193,16 @@ export async function authorize(request, env, now = Date.now()) {
   if (q.get('code_challenge_method') !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(q.get('code_challenge') ?? '')) return fail('invalid_request');
   if (q.get('resource') && ![resource(request), issuer(request), issuer(request) + '/'].includes(q.get('resource'))) return fail('invalid_target');
   if ((q.get('state') ?? '').length > 2048) return fail('invalid_request');
+  // Only now, for a request that passed every check above, may the page list the connections to choose from.
+  const profiles = choices(env);
+  let requested = null;
+  if (profiles.length > 1) {
+    const asked = q.getAll('profile');
+    if (!asked.length) return picker(request, profiles);
+    const chosen = asked.length === 1 && profiles.find(profile => identityId(profile) === asked[0]);
+    requested = chosen && resolveProfile(env, asked[0]);
+    if (!requested) return picker(request, profiles, 400);
+  }
   const id = randomToken(18), browser = randomToken(32);
   const code = [...crypto.getRandomValues(new Uint8Array(8))].map(b => PAIRING[b % 32]).join('');
   const browserHash = await sha256hex(browser);
@@ -176,12 +212,13 @@ export async function authorize(request, env, now = Date.now()) {
     env.DB.prepare('DELETE FROM oauth_requests WHERE expires_at <= ?').bind(now),
     env.DB.prepare('DELETE FROM oauth_requests WHERE id = (SELECT id FROM oauth_requests WHERE approved = 0 ORDER BY created_at, rowid LIMIT 1) ' +
       'AND (SELECT count(*) FROM oauth_requests) >= ? AND EXISTS (SELECT 1 FROM oauth_clients WHERE id = ?)').bind(MAX_PENDING, q.get('client_id')),
-    env.DB.prepare('INSERT INTO oauth_requests (id, browser_hash, pairing_code, client_id, redirect_uri, state, code_challenge, created_at, expires_at) ' +
-      'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM oauth_requests) < ? AND EXISTS (SELECT 1 FROM oauth_clients WHERE id = ?)')
-      .bind(id, browserHash, code, q.get('client_id'), redirect, q.get('state'), q.get('code_challenge'), now, now + REQUEST_MS, MAX_PENDING, q.get('client_id')),
+    env.DB.prepare('INSERT INTO oauth_requests (id, browser_hash, pairing_code, client_id, redirect_uri, state, code_challenge, created_at, expires_at, requested_identity_id) ' +
+      'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM oauth_requests) < ? AND EXISTS (SELECT 1 FROM oauth_clients WHERE id = ?)')
+      .bind(id, browserHash, code, q.get('client_id'), redirect, q.get('state'), q.get('code_challenge'), now, now + REQUEST_MS, requested?.id ?? null,
+        MAX_PENDING, q.get('client_id')),
   ]);
   if (!admitted.meta.changes) return fail('temporarily_unavailable');
-  const response = waiting(request, env, id, code);
+  const response = waiting(request, env, id, code, requested);
   // The cookie ties the approval to the browser that started it; the pairing code alone redeems nothing.
   response.headers.append('Set-Cookie', 'bridge_signin=' + browser + '; Path=/authorize; Max-Age=600; HttpOnly; Secure; SameSite=Lax');
   return response;
@@ -199,7 +236,7 @@ export async function continueAuthorization(request, env, now) {
   // sign-in started gets no code and no token, whatever was approved in the meantime.
   if (!allowedRedirect(row.redirect_uri, env)) return page('Sign-in request not recognised', ['This sign-in request did not come from a registered app.']);
   if (row.code_hash) return page('Sign-in already completed', ['You can close this page.']);
-  if (!row.approved) return waiting(request, env, id, row.pairing_code);
+  if (!row.approved) return waiting(request, env, id, row.pairing_code, row.requested_identity_id ? resolveProfile(env, row.requested_identity_id) : null);
   const code = randomToken(32);
   const codeHash = await sha256hex(code);
   if (!resolveProfile(env, row.identity_id)) return page('Connection profile unavailable', ['The bridge owner must enable this approved connection profile before sign-in can continue.']);

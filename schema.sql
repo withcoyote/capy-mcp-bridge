@@ -3,7 +3,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 CREATE TABLE IF NOT EXISTS oauth_requests (
   id TEXT PRIMARY KEY, browser_hash TEXT NOT NULL, pairing_code TEXT NOT NULL UNIQUE,
   client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, state TEXT, code_challenge TEXT NOT NULL,
-  approved INTEGER NOT NULL DEFAULT 0, code_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+  approved INTEGER NOT NULL DEFAULT 0, code_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  -- The connection the sign-in page asked for. Only a request shown to the owner; never a grant.
+  requested_identity_id TEXT);
 CREATE TABLE IF NOT EXISTS oauth_tokens (
   hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, grant_id TEXT NOT NULL,
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);

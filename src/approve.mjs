@@ -2,7 +2,7 @@
 // a request is the owner's only if it carries a token signed by the account's Access keys, issued for this
 // application, unexpired, and for the owner's email. Without the three Access bindings it refuses everyone.
 import { boundedText, unb64 } from './crypto.mjs';
-import { allowedRedirect, clientProfile, page, privacyNotice } from './oauth.mjs';
+import { allowedRedirect, clientProfile, page, privacyNotice, profileLabel } from './oauth.mjs';
 import { allIdentityEnvironments, approveIdentity, identityId, resolveProfile } from './identities.mjs';
 
 const KEYS_MS = 10 * 60_000, REFETCH_MS = 60_000, SKEW_MS = 60_000;
@@ -72,15 +72,18 @@ export async function isOwner(request, env, now) {
 
 const escape = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const hidden = (name, value) => '<input type="hidden" name="' + name + '" value="' + escape(value) + '">';
+// With several profiles the owner may leave the choice to the one the sign-in asked for; the next page shows
+// which that is before anything is approved. A sign-in that asked for none still needs the owner's choice.
+const profileSelect = (profiles, selected = '') => '<select name="identity_id">' +
+  (selected ? '' : '<option value="" selected>Use the connection the sign-in asked for</option>') +
+  profiles.map(profile => '<option value="' + escape(identityId(profile)) + '"' + (identityId(profile) === selected ? ' selected' : '') + '>' +
+    profileLabel(profile) + '</option>').join('') + '</select>';
 function approvalForm(env) {
   const profiles = allIdentityEnvironments(env);
   if (!profiles.length) return '<p>No connection profiles are currently configured and enabled.</p>';
-  const label = profile => escape(profile.BRIDGE_PROFILE_NAME) + ' — ' +
-    (profile.CAPY_PROJECT_IDS === '*' ? 'all projects available to this account' : profile.CAPY_PROJECT_IDS.length + ' approved projects');
   const choice = profiles.length === 1
-    ? 'Connection profile <strong>' + label(profiles[0]) + '</strong>' + hidden('identity_id', identityId(profiles[0]))
-    : '<label>Connection profile <select name="identity_id" required><option value="" selected disabled>Choose a profile</option>' +
-      profiles.map(profile => '<option value="' + escape(identityId(profile)) + '">' + label(profile) + '</option>').join('') + '</select></label>';
+    ? 'Connection profile <strong>' + profileLabel(profiles[0]) + '</strong>' + hidden('identity_id', identityId(profiles[0]))
+    : '<label>Connection profile ' + profileSelect(profiles) + '</label>';
   return '<form method="post" action="/approve"><label>Pairing code <input name="code" autocomplete="off" autofocus required></label> ' +
     choice + ' <button>Review the sign-in</button></form>';
 }
@@ -95,7 +98,7 @@ function form(env, title, lines, status = 200) {
 const refused = () => page('Not available', ['This page is only for the owner of this bridge, signed in through Cloudflare Access.'], null, 403);
 
 const CLIENT_NAMES = { chatgpt: 'ChatGPT', claude: 'Claude', other: 'an app listed in OAUTH_REDIRECT_URIS' };
-const pending = (env, code, now) => env.DB.prepare('SELECT r.id, r.client_id, r.redirect_uri, r.created_at, c.redirect_uris FROM oauth_requests r ' +
+const pending = (env, code, now) => env.DB.prepare('SELECT r.id, r.client_id, r.redirect_uri, r.created_at, r.requested_identity_id, c.redirect_uris FROM oauth_requests r ' +
   'LEFT JOIN oauth_clients c ON c.id = r.client_id WHERE r.pairing_code = ? AND r.approved = 0 AND r.code_hash IS NULL AND r.expires_at > ?').bind(code, now).first();
 // The same test the sign-in itself must pass: the app's registration and this request's address are both still allowed.
 function admitted(env, row) {
@@ -105,6 +108,7 @@ function admitted(env, row) {
 // The pairing code alone tells the owner nothing about who started the sign-in, and anyone can start one.
 // So the first post only shows the stored request; nothing is approved until the owner confirms that request.
 async function review(env, row, code, id, profile, now) {
+  const profiles = allIdentityEnvironments(env);
   const others = (await env.DB.prepare('SELECT count(*) AS n FROM oauth_requests WHERE approved = 0 AND code_hash IS NULL AND expires_at > ? AND id != ?')
     .bind(now, row.id).first())?.n ?? 0;
   const app = CLIENT_NAMES[clientProfile([row.redirect_uri], env)];
@@ -119,12 +123,18 @@ async function review(env, row, code, id, profile, now) {
       (connector ? '<br>ChatGPT connector id: <strong>' + escape(connector) + '</strong>. Check that it is the connector you created.' : ''),
     'Client id: <strong>' + escape(row.client_id) + '</strong>',
     'Sign-in started: <strong>' + escape(new Date(row.created_at).toISOString()) + '</strong> (' + (minutes ? minutes + ' min ago' : 'less than a minute ago') + ')',
+    ...(row.requested_identity_id ? ['Requested connection: <strong>' + escape(resolveProfile(env, row.requested_identity_id)?.name ?? 'a profile that is no longer available') + '</strong>'] : []),
     'Connection profile: <strong>' + escape(profile.name) + '</strong>',
+    ...(row.requested_identity_id && row.requested_identity_id !== id ? ['<strong>Warning:</strong> this is not the connection the sign-in asked for. ' +
+      'Approving gives this sign-in <strong>' + escape(profile.name) + '</strong>. Approve it only if you mean to.'] : []),
     others ? '<strong>' + others + ' other sign-in' + (others === 1 ? ' is' : 's are') + ' also waiting.</strong> If you started only one, someone else started the others.'
       : 'No other sign-in is waiting.',
     privacyNotice(env),
     '<form method="post" action="/approve">' + hidden('code', code) + hidden('identity_id', id) + hidden('confirm', row.id) +
       '<button>Approve this sign-in</button></form> <a href="/approve">Cancel</a>',
+    // Changing the profile shows this page again for the new one; it never approves by itself.
+    ...(profiles.length > 1 ? ['<form method="post" action="/approve">' + hidden('code', code) +
+      '<label>Choose a different connection ' + profileSelect(profiles, id) + '</label> <button>Review with this connection</button></form>'] : []),
   ]);
   response.headers.set('Referrer-Policy', 'same-origin');
   return response;
@@ -143,13 +153,19 @@ export async function approve(request, env, now) {
   const fields = new URLSearchParams(body);
   const code = (fields.get('code') ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   // Only the protected owner form selects a profile. Existing single-profile operator workflows
-  // can omit it; configured multi-profile deployments always require an explicit owner selection.
-  const id = fields.get('identity_id') ?? (env.BRIDGE_IDENTITIES_JSON === undefined ? 'legacy' : '');
-  const profile = fields.getAll('identity_id').length <= 1 && resolveProfile(env, id);
-  if (!profile) return form(env, 'Connection profile unavailable', ['Choose a configured, enabled connection profile.'], 400);
+  // can omit it. With several profiles, an empty choice means the profile the sign-in asked for, which the
+  // review page shows; a sign-in that asked for none still needs an explicit owner selection.
+  const chosen = fields.getAll('identity_id').length <= 1 ? fields.get('identity_id') ?? (env.BRIDGE_IDENTITIES_JSON === undefined ? 'legacy' : '') : null;
+  const unavailable = () => form(env, 'Connection profile unavailable', ['Choose a configured, enabled connection profile.'], 400);
+  if (chosen === null || (chosen && !resolveProfile(env, chosen))) return unavailable();
   const missing = () => form(env, 'No connection is waiting with that code', ['Check the code in the app window. A code stops working after ten minutes.']);
   const row = code.length === 8 && await pending(env, code, clock());
   if (ownerUntil <= clock()) return refused();
+  const id = chosen || (row?.requested_identity_id ?? '');
+  const profile = resolveProfile(env, id);
+  if (!profile && !chosen && row?.requested_identity_id) return form(env, 'Connection profile unavailable',
+    ['The connection this sign-in asked for is not available now. Choose a configured, enabled connection profile.'], 400);
+  if (!profile) return unavailable();
   if (!row) return missing();
   // Recheck the owner after the body and pending-request lookup, immediately before approval.
   const confirming = fields.getAll('confirm').length === 1 && fields.get('confirm') === row.id;

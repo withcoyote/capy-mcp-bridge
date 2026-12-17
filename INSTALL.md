@@ -158,7 +158,7 @@ Keep the defaults: the D1 database private, secrets only as Worker secrets, `/ap
 Live reads have been checked through an existing approved connection on a reviewed public build. The current two-step sign-in flow is covered locally; a fresh ChatGPT sign-in still needs hosted verification. See [Verification](docs/VERIFICATION.md).
 
 1. In ChatGPT, add a connector with the address `https://<your worker>/mcp`.
-2. ChatGPT opens the Worker's sign-in page, which shows a pairing code.
+2. ChatGPT opens the Worker's sign-in page, which shows a pairing code. On a Worker with [several agents](#one-gateway-for-several-agents) it first asks which one to connect as.
 3. Open `https://<your worker>/approve`, sign in through Access as `OWNER_EMAIL`, and approve that code. Approve only a code you just started yourself.
 4. Ask the assistant to list your Capy projects.
 
@@ -177,7 +177,7 @@ Approving grants that connection ordinary Capy writes as well as reads, with the
 | `OAUTH_CLIENTS` | which built-in client apps may sign in: `chatgpt`, `claude` or both, comma-separated. Unset or blank means ChatGPT only, which is how the example ships; set `chatgpt,claude` to admit Claude. A name it does not know switches sign-in off for everyone |
 | `OAUTH_REDIRECT_URIS` | further sign-in redirect addresses you admit for another MCP client; default none. See Claude and other MCP clients below |
 
-`BRIDGE_IDENTITIES_JSON`, `DOT_ROUTING_ENABLED`, `OWNERSHIP_ENABLED`, `CONTINUITY_ENABLED`, `CONTINUITY_V2_WRITES_ENABLED`, `CREW_CONNECTION_DELEGATION_ENABLED` and `WORKSPACE_AGENTS_JSON` switch on features that are not part of v0.1. Leave them unset.
+`BRIDGE_IDENTITIES_JSON` is opt-in and was outside v0.1: it serves several agents from one Worker, with a choice on the sign-in page. See [One gateway for several agents](#one-gateway-for-several-agents). `DOT_ROUTING_ENABLED`, `OWNERSHIP_ENABLED`, `CONTINUITY_ENABLED`, `CONTINUITY_V2_WRITES_ENABLED`, `CREW_CONNECTION_DELEGATION_ENABLED` and `WORKSPACE_AGENTS_JSON` switch on features that are not part of v0.1. Leave them unset.
 
 ## Choosing where work runs
 
@@ -216,6 +216,54 @@ Take the address from the client's documentation or from the error it shows when
 Removing an app from `OAUTH_CLIENTS`, or an address from `OAUTH_REDIRECT_URIS`, stops its sign-ins, codes, new tokens and tool calls while it is off. It is a pause, not a revocation: put the setting back and connections approved earlier work again without a new approval. To end connections for good, delete their rows from the `oauth_tokens` table in your D1 database. Deleting every row disconnects every client, and each then needs a new approval. That follows from how the Worker looks tokens up; it has not been run as a procedure.
 
 Every connection, from any client, is still approved by you with a pairing code behind Access, and gets the same Capy access as any other. Claude and any client admitted by address get the Capy tools only: event subscriptions, notifications and changes to the thread watch list stay with ChatGPT. After you enter a pairing code, the approval page shows the request behind it (client app, full callback address including any ChatGPT connector id, client id, start time and how many other sign-ins are waiting) and approves nothing until you confirm on that page. Check those details against the sign-in you started. A loopback address can be claimed by any program running on the same computer, so approve a pairing code only for a sign-in you started yourself.
+
+## One gateway for several agents
+
+One Worker can serve several Capy agents, each with its own Capy API key, so every client connects to one address instead of one per agent. This is opt-in. It is covered by local tests with synthetic data only; it has not been deployed or used with a live Capy account or client.
+
+### Settings
+
+Set `BRIDGE_IDENTITIES_JSON` under `vars` to one profile per agent. Every value below is an example. Write the object as one JSON string: in `wrangler.jsonc` that means one line, with each `"` inside it written `\"`.
+
+```json
+{
+  "juno":   { "name": "Juno",   "credential_binding": "JUNO_CAPY_API_KEY",   "actor_id": "user_EXAMPLE_JUNO",   "target": "juno",   "project_ids": "*", "enabled": true },
+  "willow": { "name": "Willow", "nickname": "Wil", "credential_binding": "WILLOW_CAPY_API_KEY", "actor_id": "user_EXAMPLE_WILLOW", "target": "willow",
+              "project_ids": ["project_EXAMPLE_ONE", "project_EXAMPLE_TWO"], "enabled": true }
+}
+```
+
+- The key (`juno`, `willow`) is the profile id: a lowercase letter first, then lowercase letters, digits or `_`. It is stored with every approved connection, so do not rename it once connections exist.
+- `name`, and the optional `nickname`, are what the sign-in page and the approval page show. Anyone who starts a sign-in sees them, so put nothing private in them.
+- `credential_binding` names the Worker secret that holds that agent's Capy API key: uppercase letters, digits and `_`. Store each key as its own secret, never in the file: `npx wrangler@4.172.1 secret put JUNO_CAPY_API_KEY`, then the same for `WILLOW_CAPY_API_KEY`. A connection only ever receives its own profile's key.
+- `actor_id` is that agent's Capy user id and `target` its name in event subscriptions, with the same rules as `ACTOR_ID` and `TARGET` above. When you move an agent from its own Worker, reuse that Worker's values.
+- `project_ids` is `"*"` for every project the key can reach, or a list of up to 16 project ids that this agent's connections are limited to.
+- `enabled: false` hides a profile from both pages and pauses its connections. A profile whose secret is missing cannot be chosen or used either, and `/health` reports it.
+
+At most eight profiles; a profile with a misspelled field, or a malformed setting, switches every profile off (`/health` answers 503) rather than guessing. `SUBSCRIPTION_ENCRYPTION_KEY` and the Access settings are shared by every profile.
+
+### Signing in
+
+When two or more profiles are enabled, the sign-in page first shows **Choose how to connect**, with one link per agent, its nickname and how many projects it reaches. The page appears only after the request has passed the usual checks (registered app, callback address, PKCE, resource and state), and stores nothing until a choice is made. After the choice the page shows the pairing code as usual, with the line "You asked to connect as Willow". A Worker with one profile, or without `BRIDGE_IDENTITIES_JSON`, shows no choice and behaves as before.
+
+The choice is only a request. On `/approve` you can enter just the pairing code: the review page shows **Requested connection** and the profile it will approve, which is the requested one unless you choose another in the form's list. If you choose another, the review page warns that it is not the connection the sign-in asked for, and you approve or cancel from there. A sign-in that asked for nothing, or for a profile that is no longer available, still needs you to choose one. Nothing is connected until you approve.
+
+This version adds a column to the database. A new install gets it from `schema.sql`. An existing database needs `migrations/0004-requested-identity.sql` once, **before** deploying this version; see [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
+
+### Moving from one Worker per agent to one Worker
+
+Keep the old Workers running until the last step.
+
+1. Create a new D1 database for the new Worker and run `schema.sql` on it (steps 4 and 5). Do not copy the old databases into it.
+2. Fill in its `wrangler.jsonc` as in step 7, with `BRIDGE_IDENTITIES_JSON` holding one profile per old Worker (its `TARGET`, `ACTOR_ID` and Capy key). Set each agent's key as its own secret, and a new `SUBSCRIPTION_ENCRYPTION_KEY`.
+3. Put the new Worker's `/approve` behind Access (step 6), deploy, and check `/health`.
+4. In each client (ChatGPT, Claude), add a connector with the new Worker's `/mcp` address. Choose the agent on the sign-in page, then approve on the new `/approve`, checking that **Requested connection** names that agent. Repeat for each agent you use from that client.
+5. Check reads through each new connection, for example by listing Capy projects. An agent limited by `project_ids` should see only its own projects.
+6. Only after the owner confirms every connection works, remove the old connectors from the clients, then delete the old Workers and, when no longer needed, their D1 databases and secrets.
+
+What does not move: connections, thread watches, event subscriptions and pending notifications live in each old Worker's own database. They are not copied, and they stop when that Worker is deleted. Set watches and subscriptions up again through the new connections.
+
+Schedule: this repository's example has no cron trigger, so nothing is scanned or sent. If you add one (see Notifications below), each run of the single trigger handles every enabled profile side by side in the same invocation: it deletes expired sign-ins and tokens once for the database, then for each profile prunes its expired subscriptions, scans Capy with that profile's own key, and sends that profile's due notifications; with `DOT_ROUTING_ENABLED` or `OWNERSHIP_ENABLED` it also runs those passes per profile. Add one trigger to the new Worker, not one per agent. If the old Workers had their own per-minute triggers, their schedules end with them; nothing they had queued is carried over. Running several agents in one invocation has not been measured against Cloudflare's per-invocation limits.
 
 ## Notifications (optional, and unverified in ordinary chats)
 
