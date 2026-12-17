@@ -31,10 +31,16 @@ const routes = {
   'GET /health': async (request, env) => {
     const at = Date.now(), kept = healthAnswers.get(env);
     // A clock that went backwards counts as expired rather than extending the answer's life.
-    if (kept && at >= kept.at && at - kept.at < HEALTH_MS) return plain(kept.body, kept.status);
-    const answer = await checkHealth(env);
-    healthAnswers.set(env, { at, body: answer.body, status: answer.status });
-    return plain(answer.body, answer.status);
+    if (kept && !kept.pending && at >= kept.at && at - kept.at < HEALTH_MS) return plain(kept.body, kept.status);
+    // Requests that arrive while a check runs share it rather than each running every profile's checks.
+    if (kept?.pending) { const answer = await kept.pending; return plain(answer.body, answer.status); }
+    const pending = checkHealth(env);
+    healthAnswers.set(env, { at, pending });
+    try {
+      const answer = await pending;
+      healthAnswers.set(env, { at: Date.now(), body: answer.body, status: answer.status });
+      return plain(answer.body, answer.status);
+    } catch (error) { healthAnswers.delete(env); throw error; }
   },
   'GET /.well-known/oauth-protected-resource': metadata,
   'GET /.well-known/oauth-protected-resource/mcp': metadata,

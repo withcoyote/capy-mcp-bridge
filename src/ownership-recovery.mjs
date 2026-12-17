@@ -230,13 +230,15 @@ const choice = (kind, row) => '<form method="get" action="' + PATH + '"><input t
 
 async function unresolvedList(env) {
   const namespace = configuration(env), ready = Date.now() - MIN_AGE;
-  const rows = [...(await listUncertainMutations(env, namespace)).map(row => ['operation', row]),
-    ...(await listUncertainCreations(env, namespace)).map(row => ['creation', row])];
+  const operations = await listUncertainMutations(env, namespace), creations = await listUncertainCreations(env, namespace);
+  const capped = operations.length >= 50 || creations.length >= 50;
+  const rows = [...operations.map(row => ['operation', row]), ...creations.map(row => ['creation', row])];
   if (!rows.length) return ['No write or create is waiting for a decision.'];
   const waiting = rows.filter(([, row]) => !(row.started_at <= ready)).length;
   return ['These requests lost their answer, so they may or may not have reached Capy. Each one blocks its item (or new work in its project) until it is resolved. Check the item in Capy first; the bridge records your decision as yours and does not repeat or cancel anything.',
     ...rows.filter(([, row]) => row.started_at <= ready).map(([kind, row]) => describeRow(kind, row) + ' ' + choice(kind, row)),
-    ...(waiting ? [waiting + ' more started less than ten minutes ago and cannot be resolved yet.'] : [])];
+    ...(waiting ? [waiting + ' more started less than ten minutes ago and cannot be resolved yet.'] : []),
+    ...(capped ? ['More may be waiting than this page lists. Resolve these and reload to see the rest.'] : [])];
 }
 
 async function resolvePreview(request, env, requested) {
