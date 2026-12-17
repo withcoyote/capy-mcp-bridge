@@ -6,6 +6,7 @@ import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/valida
 import contract from '../contracts/contract.json' with { type: 'json' };
 import { projectOperationOffered, restrictedIdentity } from './capy-access.mjs';
 import { boundedText, unb64 } from './crypto.mjs';
+import { failure, toolResult } from './results.mjs';
 
 const ORIGIN = 'https://api.capy.ai', MAX_BYTES = 1_000_000, MAX_ERROR_BYTES = 65_536, TIMEOUT_MS = 30_000, UPLOAD_MS = 60_000;
 // The largest file that can be sent inside one tool call. A larger file goes through capy_files_prepare_upload.
@@ -239,8 +240,7 @@ export function configuredCapyTool(env, tool) {
   return { ...tool, inputSchema, description };
 }
 
-const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }], ...(data && typeof data === 'object' && !Array.isArray(data) ? { structuredContent: data } : {}) });
-export const failure = (code, more = {}) => ({ ...result({ error: { code, ...more } }), isError: true });
+export { failure, toolResult };
 
 function labelled(text, name) {
   let rest = text;
@@ -335,9 +335,9 @@ async function call(env, op, schema, input) {
   const answer = await send(env, op.method, path + (query.size ? '?' + query : ''), op.body ? args : undefined);
   if (answer.failed) return answer.failed;
   if (op.operation_id === 'files.upload' && !(Array.isArray(answer.data?.targets) && answer.data.targets.every(storage))) return failure('unsafe_upload_target');
-  if (!op.selectResult) return result(answer.data);
+  if (!op.selectResult) return toolResult(answer.data);
   const selected = answer.data && typeof answer.data === 'object' && !Array.isArray(answer.data) ? op.selectResult(answer.data, input, env) : null;
-  return selected === null ? failure('unverifiable_answer', op.method === 'GET' ? {} : { writeMayHaveSucceeded: true }) : result(selected);
+  return selected === null ? failure('unverifiable_answer', op.method === 'GET' ? {} : { writeMayHaveSucceeded: true }) : toolResult(selected);
 }
 
 // Uploads one file whose content came in the tool call: asks Capy where it goes, puts the bytes there, and
@@ -361,7 +361,7 @@ async function upload(env, args) {
     await stored.body?.cancel();
   } catch { return failure('storage_upload_uncertain'); }
   if (!stored.ok) return failure('storage_upload_failed', { status: stored.status });
-  return result({ fileId: target.fileId, name: args.name, sizeBytes: bytes.length, uploaded: true });
+  return toolResult({ fileId: target.fileId, name: args.name, sizeBytes: bytes.length, uploaded: true });
 }
 
 const NOTES = {

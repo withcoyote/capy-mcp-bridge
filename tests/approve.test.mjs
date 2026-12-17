@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { environment, setDatabaseClock } from './d1.mjs';
-import { bodyOnRead, call, challengeFor, continueSignIn, ORIGIN, registerClient, signIn } from './helpers.mjs';
+import { bodyOnRead, call, challengeFor, continueSignIn, ORIGIN, registerClient, rpc, signIn, tokens } from './helpers.mjs';
 
 const TEAM = 'https://team.cloudflareaccess.com', AUD = 'a'.repeat(64), OWNER = 'owner@example.com';
 const keyPair = () => crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
@@ -227,11 +227,13 @@ test('one enabled configured profile is shown directly and rechecked at final co
   assert.equal(approved(env), 1);
 });
 
-test('only the protected owner page lists profiles and requires an explicit selection when several are enabled', async t => {
+test('only the protected owner page lists profiles and requires an explicit selection when several are enabled and the sign-in asked for none', async t => {
   const env = identities(bridge(t)), s = await signIn(env);
+  // A request stored before the sign-in page offered a choice, or by an operator's own workflow, names no profile.
+  env.DB.raw.prepare('UPDATE oauth_requests SET requested_identity_id = NULL WHERE id = ?').run(s.request);
   const form = await open(env, await token()), html = await form.text();
-  assert.match(html, /<select name="identity_id" required>/);
-  assert.match(html, /<option value="" selected disabled>Choose a profile/);
+  assert.match(html, /<select name="identity_id">/);
+  assert.match(html, /<option value="" selected>Use the connection the sign-in asked for/);
   assert.match(html, /Kiwi &amp; friends &lt;test&gt;/);
   assert.match(html, /2 approved projects/);
   assert.equal(html.includes('kiwi_test'), false);
@@ -300,4 +302,107 @@ test('an approved request with no immutable identity binding never produces an a
   assert.equal(response.headers.get('Location'), null);
   assert.match(await response.text(), /Connection profile unavailable/);
   assert.equal(env.DB.raw.prepare('SELECT code_hash FROM oauth_requests WHERE id=?').get(s.request).code_hash, null);
+});
+
+const grantOf = (env, request) => env.DB.raw.prepare('SELECT identity_id FROM oauth_grant_identities WHERE grant_id=?').get(request)?.identity_id;
+
+test('the owner can enter only the code: the review shows and approves the connection the sign-in asked for', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  assert.match(s.html, /You asked to connect as <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
+  const shown = await submit(env, await token(), s.pairing);
+  assert.equal(shown.status, 200);
+  const html = await shown.text();
+  assert.match(html, /Requested connection: <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
+  assert.match(html, /Connection profile: <strong>Kiwi &amp; friends &lt;test&gt; — 2 approved projects<\/strong>/);
+  assert.match(html, /This connection profile was chosen by the sign-in, not by you\. Check that it is the one you mean/);
+  assert.match(html, /Approving lets that app read and change Capy data as <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>, in 2 approved projects\./);
+  assert.doesNotMatch(html, /every project that key can reach/);
+  assert.doesNotMatch(html, /not the connection the sign-in asked for/);
+  assert.match(html, /<input type="hidden" name="identity_id" value="kiwi">/);
+  assert.match(html, /<option value="kiwi" selected>/, 'the requested profile is preselected');
+  assert.equal(approved(env), 0, 'reviewing approves nothing');
+  const done = await submit(env, await token(), s.pairing, ORIGIN, 'kiwi', confirmValue(html));
+  assert.match(await done.text(), /Approved/);
+  assert.equal(grantOf(env, s.request), 'kiwi');
+});
+
+test('choosing another connection than the one asked for shows a warning before the owner approves it', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  const shown = await submit(env, await token(), s.pairing, ORIGIN, 'legacy');
+  const html = await shown.text();
+  assert.match(html, /Requested connection: <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
+  assert.match(html, /Connection profile: <strong>Tundra — all projects available to this account<\/strong>/);
+  assert.doesNotMatch(html, /chosen by the sign-in, not by you/, 'the owner chose this profile');
+  assert.match(html, /<strong>Warning:<\/strong> this is not the connection the sign-in asked for\. Approving gives this sign-in <strong>Tundra<\/strong>/);
+  assert.match(html, /<option value="legacy" selected>/);
+  assert.equal(approved(env), 0);
+  assert.match(await (await submit(env, await token(), s.pairing, ORIGIN, 'legacy', confirmValue(html))).text(), /Approved/);
+  assert.equal(grantOf(env, s.request), 'legacy', 'the owner decides, not the requester');
+});
+
+test('a requested connection that is no longer available needs the owner to choose one', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  delete env.CAPY_KIWI_API_KEY;
+  const response = await submit(env, await token(), s.pairing);
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /The connection this sign-in asked for is not available now/);
+  assert.equal(approved(env), 0);
+  assert.match(await (await confirmed(env, s.pairing, ORIGIN, 'legacy')).text(), /Approved/);
+  assert.equal(grantOf(env, s.request), 'legacy');
+});
+
+test('a single-profile install shows no requested connection, warning or second form on the review', async t => {
+  const env = bridge(t), s = await signIn(env);
+  const html = await (await submit(env, await token(), s.pairing)).text();
+  assert.doesNotMatch(html, /Requested connection|not the connection the sign-in asked for|Choose a different connection|<select/);
+  assert.match(html, /Connection profile: <strong>Kiwi — all projects available to this account<\/strong>/);
+  assert.doesNotMatch(html, /chosen by the sign-in, not by you/);
+  assert.match(html, /in every project that key can reach/, 'the single-profile notice is unchanged');
+});
+
+test('with several profiles and the default choice, a wrong or expired code says that no connection is waiting', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  for (const code of ['WRONG234', '']) {
+    const response = await submit(env, await token(), code);
+    assert.equal(response.status, 200, code);
+    const html = await response.text();
+    assert.match(html, /No connection is waiting with that code/, code);
+    assert.doesNotMatch(html, /Connection profile unavailable/, code);
+  }
+  env.DB.raw.prepare('UPDATE oauth_requests SET expires_at = 0 WHERE id = ?').run(s.request);
+  assert.match(await (await submit(env, await token(), s.pairing)).text(), /No connection is waiting with that code/);
+  assert.equal(approved(env), 0);
+});
+
+test('a requested connection disabled between the review and the confirmation is not approved', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  const html = await (await submit(env, await token(), s.pairing)).text();
+  assert.match(html, /<input type="hidden" name="identity_id" value="kiwi">/);
+  const entries = JSON.parse(env.BRIDGE_IDENTITIES_JSON);
+  entries.kiwi.enabled = false;
+  env.BRIDGE_IDENTITIES_JSON = JSON.stringify(entries);
+  const response = await submit(env, await token(), s.pairing, ORIGIN, 'kiwi', confirmValue(html));
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /Connection profile unavailable/);
+  assert.equal(approved(env), 0);
+  assert.equal(grantOf(env, s.request), undefined);
+  // With only the code, the review says the requested connection is gone and asks the owner to choose.
+  const again = await submit(env, await token(), s.pairing);
+  assert.equal(again.status, 400);
+  assert.match(await again.text(), /The connection this sign-in asked for is not available now/);
+});
+
+// The rest of revoking is covered in approve-revoke.test.mjs, which runs without the Worker. This checks the route itself.
+test('a connection the owner revokes on the page can no longer call /mcp', async t => {
+  const env = bridge(t), s = await tokens(env), access = s.body.access_token;
+  assert.equal((await rpc(env, access, 'tools/list')).status, 200);
+  const listed = await (await open(env, await token())).text();
+  assert.equal(/name="revoke" value="([^"]+)"/.exec(listed)[1], s.request);
+  const review = await call(env, '/approve', { method: 'POST', headers: headers(await token(), ORIGIN), body: new URLSearchParams({ revoke: s.request }) });
+  assert.match(await review.text(), /Revoke this connection\?/);
+  assert.equal((await rpc(env, access, 'tools/list')).status, 200, 'reviewing revokes nothing');
+  const done = await call(env, '/approve', { method: 'POST', headers: headers(await token(), ORIGIN),
+    body: new URLSearchParams({ revoke: s.request, identity_id: 'legacy', confirm: s.request }) });
+  assert.match(await done.text(), /Connection revoked/);
+  assert.equal((await rpc(env, access, 'tools/list')).status, 401);
 });

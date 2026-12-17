@@ -17,19 +17,30 @@ export async function register(request, redirect = REDIRECT, ...otherRedirects) 
   return request('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [redirect, ...otherRedirects] }) });
 }
 
-export async function startSignIn(request, verifier = 'v'.repeat(50), redirect = REDIRECT, state = 'st-1') {
+// With several connection profiles the sign-in page first asks which one is wanted. The browser follows the
+// link for `profile`, or the first one listed, as a person would; the owner still approves the profile.
+export async function startSignIn(request, verifier = 'v'.repeat(50), redirect = REDIRECT, state = 'st-1', profile) {
   const registered = await register(request, redirect);
   assert.equal(registered.status, 201, redirect);
   const clientId = (await registered.json()).client_id;
   const query = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirect, state,
     code_challenge: challengeFor(verifier), code_challenge_method: 'S256', resource: ORIGIN + '/mcp' });
-  const started = await request('/authorize?' + query);
+  let started = await request('/authorize?' + query);
   assert.equal(started.status, 200);
+  let picked = null;
+  if (!started.headers.get('Set-Cookie')) {
+    const links = [...(await started.text()).matchAll(/<a href="(\/authorize\?[^"]+)">/g)].map(match => match[1].replaceAll('&amp;', '&'));
+    picked = links.find(link => new URLSearchParams(link.split('?')[1]).get('profile') === profile) ?? (profile === undefined ? links[0] : undefined);
+    assert.ok(picked, 'the sign-in page offers the connection ' + profile);
+    started = await request(picked);
+    assert.equal(started.status, 200);
+  }
   const cookie = started.headers.get('Set-Cookie').split(';')[0];
   const html = await started.text();
   const pairing = /<strong>([A-Z2-9]{4})-([A-Z2-9]{4})<\/strong>/.exec(html).slice(1).join('');
   const requestId = /request=([A-Za-z0-9_-]+)/.exec(html)[1];
-  return { clientId, cookie, pairing, request: requestId, verifier, html, redirect, state, headers: started.headers };
+  return { clientId, cookie, pairing, request: requestId, verifier, html, redirect, state, headers: started.headers,
+    requested: picked && new URLSearchParams(picked.split('?')[1]).get('profile') };
 }
 
 export const continueLogin = (request, s) => request('/authorize/continue?request=' + s.request, { headers: { Cookie: s.cookie } });

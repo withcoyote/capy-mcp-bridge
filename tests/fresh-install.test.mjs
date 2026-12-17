@@ -15,7 +15,9 @@ const install = () => ({ DB: environment().DB, ...example.vars, CAPY_API_KEY: 'c
   SUBSCRIPTION_ENCRYPTION_KEY: Buffer.alloc(32, 3).toString('base64') });
 
 test('the example configuration has no schedule, no callback host, no optional setting and no secret', () => {
-  assert.deepEqual(Object.keys(example).sort(), ['compatibility_date', 'd1_databases', 'main', 'name', 'vars']);
+  assert.deepEqual(Object.keys(example).sort(), ['compatibility_date', 'd1_databases', 'main', 'name', 'preview_urls', 'vars']);
+  // Preview addresses stay off, so a version from before a security fix is not left reachable.
+  assert.equal(example.preview_urls, false);
   assert.deepEqual(Object.keys(example.vars).sort(), ['ACCESS_AUD', 'ACCESS_TEAM_DOMAIN', 'ACTOR_ID', 'CALLBACK_HOSTS', 'OWNER_EMAIL', 'TARGET']);
   assert.equal(example.vars.CALLBACK_HOSTS, '');
   // The shipped example admits ChatGPT alone; naming Claude is a line the operator uncomments on purpose.

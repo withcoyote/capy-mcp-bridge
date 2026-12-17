@@ -5,13 +5,14 @@ import { authorizeCapyOperation, filterCapyResult, projectOperationOffered, Proj
 import { OwnershipError, ownershipProofSchema, runOwnedMutation } from './ownership.mjs';
 import { identityEnabled, resolveIdentityEnvironment } from './identities.mjs';
 import { creationProofSchema, runOwnedCreation } from './owned-creation.mjs';
+import { toolResult } from './results.mjs';
 
 const FENCED = new Set(['messages.send', 'messages.interrupt', 'messages.cancel', 'messages.sendNow',
   'threads.rename', 'threads.archive', 'threads.unarchive', 'threads.regenerateTitle', 'threads.read',
   'threads.unread', 'threads.subscribe', 'threads.unsubscribe', 'threads.join', 'threads.leave',
   'issues.update', 'issues.comment']);
 const CREATES = new Set(['threads.create', 'issues.create']);
-const localResult = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
+const localResult = toolResult;
 function classify(value) {
   if (!value?.isError) return { outcome: 'applied', receipt: 'upstream_success' };
   const error = value.structuredContent?.error;
@@ -57,7 +58,8 @@ export function guardedCapyTools(env, tools) {
           if (!fenced && !creates && proof !== undefined) return failure('field_not_permitted');
           const crew = op === 'threads.create' && Object.hasOwn(input, 'captainId');
           if (creates && crew) return failure('ownership_creation_parent_not_supported');
-          const checked = restrictedIdentity(e) || fenced || creates || crew ? await authorizeCapyOperation(e, op, input) : { args: input, resources: [] };
+          const preflight = restrictedIdentity(e) || fenced || creates || crew;
+          const checked = preflight ? await authorizeCapyOperation(e, op, input) : { args: input, resources: [] };
           let answer;
           if (creates) {
             if (checked.resources.length) return failure('ownership_creation_parent_not_supported');
@@ -81,8 +83,10 @@ export function guardedCapyTools(env, tools) {
               answer = { ...answer, content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
             }
           } else {
-            const current = await resolveIdentityEnvironment(e, grant);
-            if (!current || !identityEnabled(e)) return failure('identity_unavailable');
+            // handleMcp has just rechecked this grant before dispatch. Look it up again only when an
+            // authorization preflight read Capy since then, so a sign-in revoked during that read sends nothing.
+            if (preflight && !await resolveIdentityEnvironment(e, grant)) return failure('identity_unavailable');
+            if (!identityEnabled(e)) return failure('identity_unavailable');
             answer = await tool.run(e, checked.args, grant, context);
             if (!await resolveIdentityEnvironment(e, grant) || !identityEnabled(e)) {
               return failure('identity_unavailable', writeWarning(tool, answer));

@@ -9,6 +9,7 @@ import { isBridgeAuthored } from './bridge-authors.mjs';
 import { resolveWorkResource } from './capy-access.mjs';
 import { position } from './threads.mjs';
 import { clientProfile } from './oauth.mjs';
+import { permittedCallback } from './callbacks.mjs';
 
 const DAY = 86_400_000, HOUR = 3_600_000, LEASE = 60_000, RETRIES = [60_000, 120_000, 300_000, 900_000, HOUR];
 const AUTHORITY = 'notification_only_recheck_user_authorization';
@@ -118,13 +119,7 @@ const finalGuard = `SELECT MIN(s.expires_at,w.expires_at,d.lease_until,n.created
   WHERE n.id=? AND s.id=? AND n.identity_id=? AND n.namespace=? AND n.created_at>?
     AND d.state='sending' AND d.lease=? AND d.lease_until>? AND s.revision=? AND ${liveRecipient}`;
 
-function callbackAllowed(env, value) {
-  try {
-    const url = new URL(value);
-    return value === url.href && value.length <= 2048 && url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.hash
-      && String(env.CALLBACK_HOSTS ?? '').split(',').map(v => v.trim()).includes(url.hostname);
-  } catch { return false; }
-}
+const callbackAllowed = (env, value) => permittedCallback(value, env) !== null;
 
 async function cleanupFeedback(env, now) {
   return env.DB.batch([

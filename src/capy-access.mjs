@@ -3,6 +3,7 @@
 // shapes and organization-wide surfaces fail closed for a project-limited identity.
 import { capy } from './capy.mjs';
 import { filterProjectRows, projectAllowed } from './identities.mjs';
+import { toolResult } from './results.mjs';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,190}$/;
 export class ProjectAccessError extends Error {
@@ -129,7 +130,7 @@ export async function filterCapyResult(env, operation, result) {
 
 const ISSUE_DETAIL = new Set(['issues.get', 'issues.create', 'issues.update', 'issues.relate', 'issues.unrelate', 'issues.link', 'issues.unlink']);
 const LOOKUPS = 20, LOOKUP_MS = 5000;
-const shaped = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
+const shaped = toolResult;
 const record = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const issueProject = issue => record(issue) && validId(issue.projectId) ? issue.projectId : null;
 

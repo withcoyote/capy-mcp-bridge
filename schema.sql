@@ -3,10 +3,14 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
 CREATE TABLE IF NOT EXISTS oauth_requests (
   id TEXT PRIMARY KEY, browser_hash TEXT NOT NULL, pairing_code TEXT NOT NULL UNIQUE,
   client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, state TEXT, code_challenge TEXT NOT NULL,
-  approved INTEGER NOT NULL DEFAULT 0, code_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+  approved INTEGER NOT NULL DEFAULT 0, code_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  -- The connection the sign-in page asked for. Only a request shown to the owner; never a grant.
+  requested_identity_id TEXT);
 CREATE TABLE IF NOT EXISTS oauth_tokens (
   hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, grant_id TEXT NOT NULL,
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+-- Most authorization checks look a grant's live tokens up by grant, kind and expiry.
+CREATE INDEX IF NOT EXISTS oauth_tokens_grant ON oauth_tokens(grant_id, kind, expires_at);
 -- Fresh-schema definitions for identity-isolated legacy event state.
 -- Existing deployments use migrations/0002-legacy-identities.sql once instead.
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -24,6 +28,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY (event_id, sub));
 CREATE INDEX IF NOT EXISTS deliveries_identity_due ON deliveries(identity_id, state, next_at);
+-- The hourly wake cap counts one source's recent deliveries to one subscription each time an event is queued.
+CREATE INDEX IF NOT EXISTS deliveries_source_recent ON deliveries(identity_id, sub, source, created_at);
 
 CREATE TABLE IF NOT EXISTS issues (
   identity_id TEXT NOT NULL DEFAULT 'legacy', id TEXT NOT NULL, code TEXT NOT NULL,
