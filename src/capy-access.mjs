@@ -160,10 +160,10 @@ function verifier(env) {
 
 // Counts on an issue row are totals over sub-issues and blockers that may sit in other projects.
 const AGGREGATES = ['subIssueCount', 'closedSubIssueCount', 'openBlockerCount'];
-// A user actor is the issue's own provenance and is kept. A thread actor is a reference to a
+// A user or service actor is the issue's own provenance (a principal, not a resource) and is kept. A thread actor is a reference to a
 // work resource: its id and code are kept only when that thread is verified in a permitted project.
 async function actor(value, verified, mark) {
-  if (!record(value) || value.kind === 'user') return value;
+  if (!record(value) || value.kind === 'user' || value.kind === 'service') return value;
   if (value.kind === 'thread' && await verified('thread', value.id)) return value;
   mark();
   return { ...value, id: null, code: null };
