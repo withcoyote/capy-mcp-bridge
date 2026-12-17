@@ -132,6 +132,7 @@ curl -sS https://<your worker address>/health
 | `DB` | D1 database | this agent's own database |
 | `TARGET` | text | the agent's name in event subscriptions: lowercase letter first, then lowercase letters, digits, `_` or `-`, at most 32 characters. Choose once; see below |
 | `ACTOR_ID` | text | the agent's Capy user id |
+| `ACTOR_KIND` | text, optional | `user` (the default) when the key belongs to a Capy member, `service` when it belongs to a Capy service user. See [Service users](#service-users) |
 | `CALLBACK_HOSTS` | text | comma-separated hosts that may receive notifications; empty accepts none |
 | `ACCESS_TEAM_DOMAIN` | text | your Access address, `https://<team>.cloudflareaccess.com` |
 | `ACCESS_AUD` | text | the audience tag of the Access application that covers `/approve` |
@@ -235,8 +236,9 @@ Set `BRIDGE_IDENTITIES_JSON` under `vars` to one profile per agent. Every value 
 
 - The key (`juno`, `willow`) is the profile id: a lowercase letter first, then lowercase letters, digits or `_`, at most 48 characters in all. It is stored with every approved connection, so do not rename it once connections exist.
 - `name`, and the optional `nickname`, are what the sign-in page and the approval page show. Anyone who starts a sign-in sees them, so put nothing private in them.
-- `credential_binding` names the Worker secret that holds that agent's Capy API key: an uppercase letter first, then uppercase letters, digits and `_`, at most 64 characters. It cannot be one of the Worker's own setting names: `DB`, `TARGET`, `ACTOR_ID`, `IDENTITY_ID`, `BRIDGE_IDENTITIES_JSON`, `CAPY_PROJECT_IDS`, `OWNERSHIP_IDENTITY_ID`, `OWNERSHIP_NAMESPACE`, `CAPY_USAGE_SCOPE_JSON`, `SUBSCRIPTION_ENCRYPTION_KEY`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `OWNER_EMAIL`, `CALLBACK_HOSTS` or `WORKSPACE_AGENT_TOKEN`; such a name makes the whole setting invalid. Store each key as its own secret, never in the file: `npx wrangler@4.172.1 secret put JUNO_CAPY_API_KEY`, then the same for `WILLOW_CAPY_API_KEY`. A connection only ever receives its own profile's key.
+- `credential_binding` names the Worker secret that holds that agent's Capy API key: an uppercase letter first, then uppercase letters, digits and `_`, at most 64 characters. It cannot be one of the Worker's own setting names: `DB`, `TARGET`, `ACTOR_ID`, `ACTOR_KIND`, `IDENTITY_ID`, `BRIDGE_IDENTITIES_JSON`, `CAPY_PROJECT_IDS`, `OWNERSHIP_IDENTITY_ID`, `OWNERSHIP_NAMESPACE`, `CAPY_USAGE_SCOPE_JSON`, `SUBSCRIPTION_ENCRYPTION_KEY`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `OWNER_EMAIL`, `CALLBACK_HOSTS` or `WORKSPACE_AGENT_TOKEN`; such a name makes the whole setting invalid. Store each key as its own secret, never in the file: `npx wrangler@4.172.1 secret put JUNO_CAPY_API_KEY`, then the same for `WILLOW_CAPY_API_KEY`. A connection only ever receives its own profile's key.
 - `actor_id` is that agent's Capy user id and `target` its name in event subscriptions, with the same rules as `ACTOR_ID` and `TARGET` above. When you move an agent from its own Worker, reuse that Worker's values.
+- `actor_kind` is optional: `"user"` (the default) when the key belongs to a Capy member, or `"service"` when it belongs to a Capy service user. Any other value switches every profile off. See [Service users](#service-users).
 - `project_ids` is `"*"` for every project the key can reach, or a list of up to 16 project ids that this agent's connections are limited to.
 - `enabled: false` hides a profile from both pages and pauses its connections. A profile whose secret is missing cannot be chosen or used either, and `/health` reports it.
 
@@ -249,6 +251,22 @@ When two or more profiles are enabled and have their key secret set, the sign-in
 The choice is only a request. On `/approve` you can enter just the pairing code: the review page shows **Requested connection** and the profile it will approve with that profile's reach, which is the requested one unless you choose another in the form's list. When you left the choice to the sign-in, the review page says so: the profile was picked by whoever started the sign-in, not by you, so check it before you approve. If you choose another, the review page warns that it is not the connection the sign-in asked for, and you approve or cancel from there. A sign-in that asked for nothing, or for a profile that is no longer available, still needs you to choose one. Nothing is connected until you approve.
 
 This version adds a column to the database. A new install gets it from `schema.sql`. Every existing database, including a legacy install with no `BRIDGE_IDENTITIES_JSON`, needs `migrations/0004-requested-identity.sql` once, **before** deploying this version: without it both `/authorize` and `/approve` fail, so no sign-in can start or be approved. `migrations/0005-indexes.sql` is optional: it adds two read indexes that a new install already has, and is safe to apply at any time and to run again. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
+
+### Service users
+
+A profile can run on a Capy service user's key instead of a member's. A service user has no login or email, so several agents (for example one for Claude in Duet and one for Claude chat) can each have their own name in Capy without a new paid account. This is covered by local tests with synthetic data only; it has not been tried with a live service user.
+
+1. In Capy, under **Settings > API**, create one service user per agent, with role `read_write`, only the projects it needs, and a monthly spend cap if you want one. Each service user is one identity: two keys on the same service user act as the same agent, so make a separate service user for each agent you want to tell apart.
+2. Create a key for it in the same place and store it as the profile's Worker secret, never in a file.
+3. If the agent should run models that Capy bills per seat, such as Claude or Codex, give the service user a member's subscription in Capy.
+4. Add the profile with `"actor_kind": "service"` and the service user's id as `actor_id`. Capy's user list shows members only, so check the id Capy reports for the service user, for example as the author of a message its key posted in a shared thread.
+
+What changes for a service-user profile:
+
+- Its own messages and issue comments are recognized as the bridge's, by kind and id together. A member and a service user with the same id are never confused.
+- It sees only threads that are shared with it.
+- Capy assigns issues to members and threads and tracks mentions of members only, so a service-user profile does not scan for issues assigned to it or mentioning it, and gets no issue notifications of its own. To hand an issue to it, assign the issue to a member and mark it with a label the agent checks, or have the agent start a thread for the work.
+- The sign-in page and `/approve` work the same way as for any other profile.
 
 ### Moving from one Worker per agent to one Worker
 

@@ -28,8 +28,8 @@ export const definition = {
   payloadSchema,
 };
 
-const isAgent = (actor, env) => actor?.kind === 'user' && actor.id === env.ACTOR_ID;
-const actorOf = actor => (actor?.kind === 'user' || actor?.kind === 'thread') && ID.test(actor.id ?? '') ? { kind: actor.kind, id: actor.id } : null;
+const isAgent = (actor, env) => actor?.kind === (env.ACTOR_KIND ?? 'user') && actor.id === env.ACTOR_ID;
+const actorOf = actor => ['user', 'thread', 'service'].includes(actor?.kind) && ID.test(actor.id ?? '') ? { kind: actor.kind, id: actor.id } : null;
 const iso = ms => new Date(ms).toISOString();
 const at = value => Number.isFinite(Date.parse(value)) ? iso(Date.parse(value)) : null;
 const fingerprint = value => sha256hex(canonical(value));
@@ -53,7 +53,10 @@ async function listed(env, field, held) {
 // in it counts as news. An issue that appears later starts with nothing accounted for, so its check reports it.
 async function discover(env, now, held) {
   const identity = identityId(env);
-  const assignee = await listed(env, 'assignee', held), mentioned = await listed(env, 'mentioned', held);
+  // Capy assigns issues to members and threads and tracks mentions of members, so a service-user
+  // profile has nothing to list: skip both reads rather than send Capy an id it does not accept there.
+  const member = (env.ACTOR_KIND ?? 'user') === 'user';
+  const assignee = member ? await listed(env, 'assignee', held) : new Map(), mentioned = member ? await listed(env, 'mentioned', held) : new Map();
   const known = new Map((await env.DB.prepare('SELECT id, code, project, assigned, mentioned, updated_at, closed FROM issues WHERE identity_id = ?').bind(identity).all()).results.map(row => [row.id, row]));
   const baseline = !await env.DB.prepare("SELECT 1 FROM state WHERE identity_id = ? AND key = 'issues_baseline'").bind(identity).first();
   const writes = [], current = new Set();
