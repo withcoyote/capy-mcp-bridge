@@ -20,7 +20,6 @@ test('the ordered Dot 2 and identity migrations preserve existing records and ma
     old.exec(sql('../migrations/0001-dot2.sql'));
     const upgrade = JSON.parse(sql('../migrations/single-endpoint.json'));
     for (const path of upgrade.apply_once_in_order) old.exec(sql('../' + path));
-    old.exec(sql('../migrations/0004-requested-identity.sql'));
     fresh.exec(sql('../schema.sql'));
     assert.deepEqual(shape(old), shape(fresh));
     for (const [table, records] of Object.entries(before)) assert.deepEqual(old.prepare('SELECT ' + Object.keys(records[0]).join(',') + ' FROM ' + table).all(), records);

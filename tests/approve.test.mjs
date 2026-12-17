@@ -313,7 +313,10 @@ test('the owner can enter only the code: the review shows and approves the conne
   assert.equal(shown.status, 200);
   const html = await shown.text();
   assert.match(html, /Requested connection: <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
-  assert.match(html, /Connection profile: <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
+  assert.match(html, /Connection profile: <strong>Kiwi &amp; friends &lt;test&gt; — 2 approved projects<\/strong>/);
+  assert.match(html, /This connection profile was chosen by the sign-in, not by you\. Check that it is the one you mean/);
+  assert.match(html, /Approving lets that app read and change Capy data as <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>, in 2 approved projects\./);
+  assert.doesNotMatch(html, /every project that key can reach/);
   assert.doesNotMatch(html, /not the connection the sign-in asked for/);
   assert.match(html, /<input type="hidden" name="identity_id" value="kiwi">/);
   assert.match(html, /<option value="kiwi" selected>/, 'the requested profile is preselected');
@@ -328,7 +331,8 @@ test('choosing another connection than the one asked for shows a warning before 
   const shown = await submit(env, await token(), s.pairing, ORIGIN, 'legacy');
   const html = await shown.text();
   assert.match(html, /Requested connection: <strong>Kiwi &amp; friends &lt;test&gt;<\/strong>/);
-  assert.match(html, /Connection profile: <strong>Tundra<\/strong>/);
+  assert.match(html, /Connection profile: <strong>Tundra — all projects available to this account<\/strong>/);
+  assert.doesNotMatch(html, /chosen by the sign-in, not by you/, 'the owner chose this profile');
   assert.match(html, /<strong>Warning:<\/strong> this is not the connection the sign-in asked for\. Approving gives this sign-in <strong>Tundra<\/strong>/);
   assert.match(html, /<option value="legacy" selected>/);
   assert.equal(approved(env), 0);
@@ -351,5 +355,39 @@ test('a single-profile install shows no requested connection, warning or second 
   const env = bridge(t), s = await signIn(env);
   const html = await (await submit(env, await token(), s.pairing)).text();
   assert.doesNotMatch(html, /Requested connection|not the connection the sign-in asked for|Choose a different connection|<select/);
-  assert.match(html, /Connection profile: <strong>Kiwi<\/strong>/);
+  assert.match(html, /Connection profile: <strong>Kiwi — all projects available to this account<\/strong>/);
+  assert.doesNotMatch(html, /chosen by the sign-in, not by you/);
+  assert.match(html, /in every project that key can reach/, 'the single-profile notice is unchanged');
+});
+
+test('with several profiles and the default choice, a wrong or expired code says that no connection is waiting', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  for (const code of ['WRONG234', '']) {
+    const response = await submit(env, await token(), code);
+    assert.equal(response.status, 200, code);
+    const html = await response.text();
+    assert.match(html, /No connection is waiting with that code/, code);
+    assert.doesNotMatch(html, /Connection profile unavailable/, code);
+  }
+  env.DB.raw.prepare('UPDATE oauth_requests SET expires_at = 0 WHERE id = ?').run(s.request);
+  assert.match(await (await submit(env, await token(), s.pairing)).text(), /No connection is waiting with that code/);
+  assert.equal(approved(env), 0);
+});
+
+test('a requested connection disabled between the review and the confirmation is not approved', async t => {
+  const env = identities(bridge(t)), s = await signIn(env, undefined, undefined, undefined, 'kiwi');
+  const html = await (await submit(env, await token(), s.pairing)).text();
+  assert.match(html, /<input type="hidden" name="identity_id" value="kiwi">/);
+  const entries = JSON.parse(env.BRIDGE_IDENTITIES_JSON);
+  entries.kiwi.enabled = false;
+  env.BRIDGE_IDENTITIES_JSON = JSON.stringify(entries);
+  const response = await submit(env, await token(), s.pairing, ORIGIN, 'kiwi', confirmValue(html));
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /Connection profile unavailable/);
+  assert.equal(approved(env), 0);
+  assert.equal(grantOf(env, s.request), undefined);
+  // With only the code, the review says the requested connection is gone and asks the owner to choose.
+  const again = await submit(env, await token(), s.pairing);
+  assert.equal(again.status, 400);
+  assert.match(await again.text(), /The connection this sign-in asked for is not available now/);
 });

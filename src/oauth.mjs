@@ -135,7 +135,9 @@ export const page = (title, lines, refresh, status = 200) => new Response(
 // the operator's own notice: an https address with no login in it. OPERATOR_CONTACT is how to reach the operator.
 // A value that does not fit is treated as absent, and the page says no notice was published rather than hide it.
 const html = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
-export function privacyNotice(env) {
+// With a chosen profile the notice states that profile's reach (asked: the sign-in's own request, which the owner
+// may still change); otherwise, as for legacy and single-profile installs, it speaks of the key itself.
+export function privacyNotice(env, profile = null, asked = false) {
   let link = null;
   const address = env?.PRIVACY_NOTICE_URL, contact = env?.OPERATOR_CONTACT;
   if (typeof address === 'string' && address.length <= 500 && !/[\s\u0000-\u001f\u007f]/.test(address)) {
@@ -144,14 +146,18 @@ export function privacyNotice(env) {
   const named = typeof contact === 'string' && contact.length > 0 && contact.length <= 200 && !/[\u0000-\u001f\u007f]/.test(contact) ? contact.trim() : '';
   return 'Before you approve: this connector is run by its operator' + (named ? ' (' + html(named) + ')' : '') + ', not by Capy or by the app you are connecting. ' +
     'Starting this sign-in has already stored a pending request here (a pairing code and the app\'s sign-in details). It expires after ten minutes and is deleted at a later clean-up. ' +
-    'Approving lets that app read and change Capy data with the operator\'s Capy API key, in every project that key can reach. ' +
+    (profile ? (asked ? 'Approving the connection you asked for' : 'Approving') + ' lets that app read and change Capy data as <strong>' + html(profile.name) + '</strong>, in ' + reachOf(profile.projectIds) + '. '
+      : 'Approving lets that app read and change Capy data with the operator\'s Capy API key, in every project that key can reach. ') +
     (link ? '<a href="' + html(link) + '" rel="noopener noreferrer">Read the operator\'s privacy notice</a> first.'
       : 'The operator has not published a privacy notice for this connector.');
 }
 
 // A connection profile as the owner's page and the sign-in picker show it: its name and how far it reaches.
-const reach = profile => profile.CAPY_PROJECT_IDS === '*' ? 'all projects available to this account' : profile.CAPY_PROJECT_IDS.length + ' approved projects';
+// profileLabel takes a profile's environment; resolvedProfileLabel the profile itself, as resolveProfile returns it.
+const reachOf = projects => projects === '*' ? 'all projects available to this account' : projects.length + ' approved projects';
+const reach = profile => reachOf(profile.CAPY_PROJECT_IDS);
 export const profileLabel = profile => html(profile.BRIDGE_PROFILE_NAME) + ' — ' + reach(profile);
+export const resolvedProfileLabel = profile => html(profile.name) + ' — ' + reachOf(profile.projectIds);
 
 // The sign-in asks which connection is wanted only where the operator configured several enabled profiles.
 // A legacy or single-profile install shows no choice and stores none, exactly as before.
@@ -174,7 +180,7 @@ function picker(request, profiles, status = 200) {
 }
 
 const waiting = (request, env, id, code, requested) => page('Waiting for the bridge owner',
-  [privacyNotice(env),
+  [privacyNotice(env, requested, true),
    ...(requested ? ['You asked to connect as <strong>' + html(requested.name) + '</strong>. The owner of this bridge sees this choice and decides which connection this sign-in gets.'] : []),
    'Pairing code: <strong>' + code.slice(0, 4) + '-' + code.slice(4) + '</strong>',
    (env.ACCESS_AUD ? 'The owner of this bridge approves this code at ' + issuer(request) + '/approve. ' : 'Give this code to the owner of this bridge. ') +

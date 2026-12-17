@@ -279,6 +279,27 @@ test('with several enabled profiles the sign-in page first asks how to connect, 
   assert.deepEqual(pendingRows(env), []);
 });
 
+test('picker links escape hostile query values and carry them back unchanged', async () => {
+  const env = twoAgents(), hostile = '"><script>alert(1)</script>&x=1\'<b>';
+  const query = await signInQuery(env, { state: hostile });
+  const html = await (await call(env, '/authorize?' + query)).text();
+  for (const markup of ['<script>', '</script>', '<b>', '"><s']) assert.equal(html.includes(markup), false, markup);
+  const links = [...html.matchAll(/<a href="([^"]*)">/g)].map(match => match[1]);
+  assert.equal(links.length, 2);
+  for (const link of links) {
+    assert.equal(/[<>"']|&(?!amp;)/.test(link), false, link);
+    const back = new URLSearchParams(link.replaceAll('&amp;', '&').split('?')[1]);
+    assert.equal(back.get('state'), hostile);
+    assert.equal(back.get('x'), null, 'an ampersand in a value starts no new parameter');
+    for (const [name, value] of query) assert.equal(back.get(name), value, name);
+  }
+  const followed = await call(env, links[1].replaceAll('&amp;', '&'));
+  assert.equal(followed.status, 200);
+  assert.ok(followed.headers.get('Set-Cookie'));
+  assert.deepEqual(env.DB.raw.prepare('SELECT state, requested_identity_id FROM oauth_requests').all().map(row => ({ ...row })),
+    [{ state: hostile, requested_identity_id: 'willow' }]);
+});
+
 test('the picker never appears for a request that fails the usual checks', async () => {
   const env = twoAgents();
   const unknown = await call(env, '/authorize?response_type=code&client_id=nope&redirect_uri=' + encodeURIComponent(REDIRECT));
@@ -295,6 +316,8 @@ test('a chosen connection is stored with the pending sign-in and named on the wa
   const env = twoAgents(), s = await signIn(env, undefined, undefined, undefined, 'willow');
   assert.equal(s.requested, 'willow');
   assert.match(s.html, /You asked to connect as <strong>Willow &lt;agent&gt;<\/strong>/);
+  assert.match(s.html, /Approving the connection you asked for lets that app read and change Capy data as <strong>Willow &lt;agent&gt;<\/strong>, in 1 approved projects\./);
+  assert.doesNotMatch(s.html, /every project that key can reach/, 'a project-limited choice is not described as the whole key');
   assert.match(s.html, /Pairing code/);
   assert.deepEqual(pendingRows(env), ['willow']);
   const again = await call(env, '/authorize/continue?request=' + s.request, { headers: { Cookie: s.cookie } });

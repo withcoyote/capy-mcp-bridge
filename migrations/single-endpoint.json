@@ -5,7 +5,8 @@
     "migrations/0002-legacy-identities.sql",
     "ownership-schema.sql",
     "owned-creation-schema.sql",
-    "work-feedback-schema.sql"
+    "work-feedback-schema.sql",
+    "migrations/0004-requested-identity.sql"
   ],
   "paths_relative_to": ".",
   "requires": [
