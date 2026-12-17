@@ -92,7 +92,7 @@ Local instrumentation measured the following. Binding calls are distinct from SQ
 | No-mention message fixture | 350 parser arrays | 0 |
 | Repeated thread cursor | 6 synthetic GETs, incorrectly complete | 3 GETs, incomplete and retryable |
 
-The scheduler probe runs the actual Worker `scheduled` entry point with synthetic identities and an in-memory database. It confirms one database-wide maintenance pass and eight scoped feedback backfills, with zero network requests. Authorization and post-I/O checks remain request-local. The default flags and optional operational modes remain; no general authorization or schema cache was added. Historical migrations remain available, and only the redundant index in the fresh-install schema was removed.
+The scheduler probe runs the actual Worker `scheduled` entry point with synthetic identities and an in-memory database. It confirms one database-wide maintenance pass and eight scoped feedback backfills, with zero network requests. Authorization and post-I/O checks remain request-local. The default flags and optional operational modes remain; no general authorization or schema cache was added (later, the parsed profile setting and the imported encryption key are kept per exact value, and `/health` keeps its answer for 30 seconds; none of these decides whether a request is authorized). Historical migrations remain available, and only the redundant index in the fresh-install schema was removed.
 
 No hosted deployment, live Capy mutation, paid work, callback registration, migration of an existing database or release tag was performed for this update. Tests verify local bridge behavior, not hosted Cloudflare latency or real chat wake-ups.
 

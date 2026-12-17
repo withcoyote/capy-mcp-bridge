@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { environment } from './d1.mjs';
 import { approve, approvedCode, call, ORIGIN, REDIRECT, registerClient, rpc, signIn, tokens } from './helpers.mjs';
+import { MAX_CLIENTS } from '../src/oauth.mjs';
 
 test('publishes the discovery documents ChatGPT reads', async () => {
   const env = environment();
@@ -25,9 +26,9 @@ test('registers only clients that redirect to ChatGPT', async () => {
 test('unused clients make room for new ones; clients in use are kept', async () => {
   const env = environment();
   const first = (await (await registerClient(env)).json()).client_id;
-  for (let i = 0; i < 12; i++) assert.equal((await registerClient(env)).status, 201);
+  for (let i = 0; i < MAX_CLIENTS + 2; i++) assert.equal((await registerClient(env)).status, 201);
   const ids = env.DB.raw.prepare('SELECT id FROM oauth_clients').all().map(r => r.id);
-  assert.equal(ids.length, 10);
+  assert.equal(ids.length, MAX_CLIENTS);
   assert.equal(ids.includes(first), false, 'the oldest unused client was dropped');
   await env.DB.prepare('UPDATE oauth_clients SET created_at = 1').run();
   await registerClient(env);
@@ -36,7 +37,7 @@ test('unused clients make room for new ones; clients in use are kept', async () 
 
 test('refuses registration only when every client slot is in use', async () => {
   const env = environment();
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < MAX_CLIENTS; i++) {
     const id = (await (await registerClient(env)).json()).client_id;
     await env.DB.prepare("INSERT INTO oauth_tokens (hash, kind, client_id, grant_id, created_at, expires_at) VALUES (?, 'refresh', ?, 'g', 1, ?)").bind('h' + i, id, Date.now() + 60_000).run();
     await env.DB.prepare("INSERT OR IGNORE INTO oauth_grant_identities (grant_id,identity_id,approved_at) VALUES ('g','legacy',1)").run();

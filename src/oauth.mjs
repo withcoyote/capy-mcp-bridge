@@ -3,8 +3,13 @@
 // or by a row update that only someone with access to the Cloudflare account can make.
 import { b64url, boundedText, randomToken, sha256, sha256hex } from './crypto.mjs';
 import { allIdentityEnvironments, environmentForGrantIdentity, identityEnabled, identityId, resolveProfile } from './identities.mjs';
+import { escapeHtml } from './html.mjs';
 
-const MAX_CLIENTS = 10, MAX_PENDING = 5, UNUSED_CLIENT_MS = 10 * 60_000, MAX_BODY = 16384;
+// Registration is open to anyone, so the client cap is spam protection, not a limit on real connections. A client
+// holding an unexpired token is never evicted and a refresh token lasts thirty days, so the cap must leave room for
+// every connector set up within that time; ten made /register refuse after about ten setups in a month.
+export const MAX_CLIENTS = 50;
+const MAX_PENDING = 5, UNUSED_CLIENT_MS = 10 * 60_000, MAX_BODY = 16384;
 const UNUSED = 'id NOT IN (SELECT client_id FROM oauth_tokens) AND id NOT IN (SELECT client_id FROM oauth_requests)';
 const REQUEST_MS = 10 * 60_000, CODE_MS = 60_000, ACCESS_MS = 60 * 60_000, REFRESH_MS = 30 * 24 * 60 * 60_000;
 const PAIRING = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -134,7 +139,7 @@ export const page = (title, lines, refresh, status = 200) => new Response(
 // Shown on the sign-in page and on the owner's approval form, before anything is approved. PRIVACY_NOTICE_URL is
 // the operator's own notice: an https address with no login in it. OPERATOR_CONTACT is how to reach the operator.
 // A value that does not fit is treated as absent, and the page says no notice was published rather than hide it.
-const html = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+const html = escapeHtml;
 // With a chosen profile the notice states that profile's reach (asked: the sign-in's own request, which the owner
 // may still change); otherwise, as for legacy and single-profile installs, it speaks of the key itself.
 export function privacyNotice(env, profile = null, asked = false) {
@@ -237,7 +242,7 @@ export async function continueAuthorization(request, env, now) {
   const browserHash = await sha256hex(browser);
   const row = await env.DB.prepare('SELECT r.*, gi.identity_id FROM oauth_requests r LEFT JOIN oauth_grant_identities gi ON gi.grant_id = r.id ' +
     'WHERE r.id = ? AND r.browser_hash = ? AND r.expires_at > ?').bind(id, browserHash, clock()).first();
-  if (!row || row.expires_at <= clock()) return page('Sign-in expired', ['Start the connection again from ChatGPT.']);
+  if (!row || row.expires_at <= clock()) return page('Sign-in expired', ['Start the connection again from the app you were connecting.']);
   // The setting is checked again here and at the token endpoint: a client app or address removed after a
   // sign-in started gets no code and no token, whatever was approved in the meantime.
   if (!allowedRedirect(row.redirect_uri, env)) return page('Sign-in request not recognised', ['This sign-in request did not come from a registered app.']);
@@ -268,7 +273,9 @@ export async function token(request, env, now) {
   const form = new URLSearchParams(text), clientId = form.get('client_id') ?? '';
   const access = randomToken(32), refresh = randomToken(32), accessHash = await sha256hex(access), refreshHash = await sha256hex(refresh);
   const tokens = json({ access_token: access, token_type: 'Bearer', expires_in: ACCESS_MS / 1000, refresh_token: refresh, scope: 'wake' }, 200, { Pragma: 'no-cache' });
-  await env.DB.prepare('DELETE FROM oauth_tokens WHERE expires_at <= ?').bind(clock()).run();
+  // No sweep here: this endpoint is public, so a write on every call would let anyone add database load. Every token
+  // query checks expires_at against the current time, so an expired row is never honoured, and the scheduled run
+  // (tick with expireOAuth) and /register delete expired rows.
 
   if (form.get('grant_type') === 'authorization_code') {
     const codeHash = await sha256hex(form.get('code') ?? '');

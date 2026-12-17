@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { environment, setDatabaseClock } from './d1.mjs';
-import { bodyOnRead, call, challengeFor, continueSignIn, ORIGIN, registerClient, signIn } from './helpers.mjs';
+import { bodyOnRead, call, challengeFor, continueSignIn, ORIGIN, registerClient, rpc, signIn, tokens } from './helpers.mjs';
 
 const TEAM = 'https://team.cloudflareaccess.com', AUD = 'a'.repeat(64), OWNER = 'owner@example.com';
 const keyPair = () => crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
@@ -390,4 +390,19 @@ test('a requested connection disabled between the review and the confirmation is
   const again = await submit(env, await token(), s.pairing);
   assert.equal(again.status, 400);
   assert.match(await again.text(), /The connection this sign-in asked for is not available now/);
+});
+
+// The rest of revoking is covered in approve-revoke.test.mjs, which runs without the Worker. This checks the route itself.
+test('a connection the owner revokes on the page can no longer call /mcp', async t => {
+  const env = bridge(t), s = await tokens(env), access = s.body.access_token;
+  assert.equal((await rpc(env, access, 'tools/list')).status, 200);
+  const listed = await (await open(env, await token())).text();
+  assert.equal(/name="revoke" value="([^"]+)"/.exec(listed)[1], s.request);
+  const review = await call(env, '/approve', { method: 'POST', headers: headers(await token(), ORIGIN), body: new URLSearchParams({ revoke: s.request }) });
+  assert.match(await review.text(), /Revoke this connection\?/);
+  assert.equal((await rpc(env, access, 'tools/list')).status, 200, 'reviewing revokes nothing');
+  const done = await call(env, '/approve', { method: 'POST', headers: headers(await token(), ORIGIN),
+    body: new URLSearchParams({ revoke: s.request, identity_id: 'legacy', confirm: s.request }) });
+  assert.match(await done.text(), /Connection revoked/);
+  assert.equal((await rpc(env, access, 'tools/list')).status, 401);
 });

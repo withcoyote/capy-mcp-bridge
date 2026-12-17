@@ -27,16 +27,40 @@ const source = env => resolved.get(env)?.source ?? env;
 export const identityId = env => resolved.get(env)?.id ?? (env?.IDENTITY_ID === undefined ? LEGACY
   : typeof env.IDENTITY_ID === 'string' && ID.test(env.IDENTITY_ID) ? env.IDENTITY_ID : null);
 
+// The parsed, validated registry for one exact BRIDGE_IDENTITIES_JSON string. The result depends on that string
+// alone, so a changed setting is simply another key and is parsed afresh. Entries are frozen all the way down so no
+// caller can change what the next lookup sees. Credentials are never cached: they are read from the Worker
+// environment on every lookup. The map is small and bounded; a Worker sees one setting per deployment.
+const PARSED = new Map(), MAX_PARSED = 4;
+const deepFreeze = value => {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const item of Object.values(value)) deepFreeze(item);
+  }
+  return value;
+};
+
 function registry(env) {
   env = source(env);
   if (!record(env)) return null;
+  // The legacy registry is built from several other settings each time and is not cached.
   if (env?.BRIDGE_IDENTITIES_JSON === undefined) {
     return { [LEGACY]: { name: env.BRIDGE_PROFILE_NAME || displayName(env.TARGET), nickname: env.BRIDGE_PROFILE_NICKNAME,
       credential_binding: 'CAPY_API_KEY', actor_id: env.ACTOR_ID, target: env.TARGET, project_ids: '*', enabled: true } };
   }
   if (typeof env.BRIDGE_IDENTITIES_JSON !== 'string' || !env.BRIDGE_IDENTITIES_JSON.length || env.BRIDGE_IDENTITIES_JSON.length > MAX_CONFIG_BYTES) return null;
+  const configured = env.BRIDGE_IDENTITIES_JSON;
+  if (PARSED.has(configured)) return PARSED.get(configured);
+  const entries = parseRegistry(configured);
+  if (PARSED.size >= MAX_PARSED) PARSED.delete(PARSED.keys().next().value);
+  PARSED.set(configured, entries);
+  return entries;
+}
+
+// A malformed setting is cached as null, so it stays refused without being parsed again.
+function parseRegistry(configured) {
   try {
-    const entries = JSON.parse(env.BRIDGE_IDENTITIES_JSON);
+    const entries = JSON.parse(configured);
     if (!record(entries) || !Object.keys(entries).length || Object.keys(entries).length > MAX_PROFILES ||
         !Object.keys(entries).every(id => ID.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype')) return null;
     // A misspelled field or malformed profile is a configuration error, never a request for wider access.
@@ -49,7 +73,7 @@ function registry(env) {
           profile.project_ids.length > MAX_PROJECTS || !profile.project_ids.every(id => typeof id === 'string' && PROJECT.test(id)) ||
           new Set(profile.project_ids).size !== profile.project_ids.length)) return null;
     }
-    return entries;
+    return deepFreeze(entries);
   } catch { return null; }
 }
 

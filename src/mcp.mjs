@@ -34,10 +34,15 @@ const LOCAL = { destructiveHint: false, openWorldHint: false };
 // saying why they could not.
 const bridgeTools = [
   { name: 'bridge_status', description: 'Report legacy Capy event health, optional crew diagnostics, and read-only connection-delegated queue readiness. Configuration and queue permission are separate from proof that a chat woke or completed work.',
-    inputSchema: input(), annotations: { readOnlyHint: true, ...LOCAL }, run: async (env, args, grant) => ({
-      ...await status(env, grant), health_scope: 'legacy_capy_events', crew: await crewStatus(env, grant),
-      readiness: await workerReadiness(env, grant),
-    }) },
+    inputSchema: input(), annotations: { readOnlyHint: true, ...LOCAL }, run: async (env, args, grant) => {
+      // Three independent reads run together. A failure is reported in the same order as when they ran one after
+      // another, so the event status refusal still comes first.
+      const settled = await Promise.allSettled([status(env, grant), crewStatus(env, grant), workerReadiness(env, grant)]);
+      const failed = settled.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+      const [events, crew, readiness] = settled.map(result => result.value);
+      return { ...events, health_scope: 'legacy_capy_events', crew, readiness };
+    } },
   { name: 'bridge_thread_watch_list', description: 'List the Capy threads this bridge watches for tags of the agent.',
     inputSchema: input(), annotations: { readOnlyHint: true, ...LOCAL }, run: env => watches(env) },
   { name: 'bridge_thread_watch_add', description: 'Start watching a Capy thread the agent can read. A later tag of the agent in it wakes the subscribed task; what the thread already holds does not.',
@@ -89,15 +94,19 @@ function server(env, grant, client, ctx, diagnostic) {
     // Keep it out of tool arguments, logs, ordinary Capy requests, and returned credentials.
     const context = { client, metadata: request.params?._meta };
     // A failure nobody planned for is answered in fixed words, never the error's own, and is not tried again.
-    let result;
+    let result, thrown = null;
     try { result = validator.getValidator(tool.inputSchema)(args).valid ? await tool.run(env, args, grant, context) : failure('invalid_arguments'); }
-    catch { result = failure('tool_failed', !tool.annotations.readOnlyHint ? { writeMayHaveSucceeded: true } : {}); }
+    catch (e) {
+      // Only the error's class name is kept for the log line below, and only when it is a plain identifier.
+      thrown = typeof e?.name === 'string' && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(e.name) ? e.name : 'Error';
+      result = failure('tool_failed', !tool.annotations.readOnlyHint ? { writeMayHaveSucceeded: true } : {});
+    }
     if (!result.isError && tool.name === 'bridge_worker_register') {
       result = await annotateCrewRegistration(env, grant, context, result);
     }
     // Which tool, and a fixed label for how it went. Never the arguments or the result.
     const failed = result.isError ? { code: result.structuredContent?.error.code ?? result.content[0].text, status: result.structuredContent?.error.status } : {};
-    console.log(JSON.stringify({ event: 'tool', tool: tool.name, ok: !result.isError, ...failed }));
+    console.log(JSON.stringify({ event: 'tool', tool: tool.name, ok: !result.isError, ...failed, ...(thrown ? { error: thrown } : {}) }));
     if (!result.isError && !tool.annotations.readOnlyHint && /^bridge_(worker|task)_/.test(tool.name) && ctx?.waitUntil) {
       ctx.waitUntil(tickCrew(env).catch(() => console.error(JSON.stringify({ event: 'crew_tick_failed' }))));
     }

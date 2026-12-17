@@ -6,6 +6,7 @@ import { Refused } from './events.mjs';
 import { clientProfile } from './oauth.mjs';
 import { cleanupChatRoutes } from './chat-routing.mjs';
 import { identityEnabled, identityId, resolveIdentityEnvironment } from './identities.mjs';
+import { permittedCallback } from './callbacks.mjs';
 
 export const CREW_EVENT = 'capy.worker.activity';
 const HOUR = 3_600_000, DAY = 24 * HOUR, MAX_SUBS = 64, LEASE_MS = 60_000;
@@ -31,13 +32,9 @@ export const crewEventDefinition = {
 };
 
 function destination(value, env) {
-  let url;
-  try { url = new URL(value); } catch { throw new Refused('callback_destination_blocked', -32015); }
-  const hosts = String(env.CALLBACK_HOSTS ?? '').split(',').map(v => v.trim()).filter(Boolean);
-  if (typeof value !== 'string' || value.length > 2048 || value !== url.href || url.protocol !== 'https:' || url.username || url.password || url.hash || url.port || !hosts.includes(url.hostname)) {
-    throw new Refused('callback_destination_blocked', -32015);
-  }
-  return url.href;
+  const href = permittedCallback(value, env);
+  if (!href) throw new Refused('callback_destination_blocked', -32015);
+  return href;
 }
 
 async function argumentsFor(env, grant, params, now) {

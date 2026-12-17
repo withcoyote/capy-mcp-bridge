@@ -2,6 +2,7 @@
 import { open, randomToken, signWebhook } from './crypto.mjs';
 import { identityEnabled, identityId, projectAllowed } from './identities.mjs';
 import { clientProfile, clientProfileOfGrant } from './oauth.mjs';
+import { callbackHosts, permittedCallback } from './callbacks.mjs';
 
 const CALLBACK_MS = 10_000, STUCK_MS = 2 * 60_000, WAKES_PER_HOUR = 12, PER_RUN = 20, HOLD_MS = 24 * 60 * 60_000;
 // Both timestamps are supplied from the current clock. Stored rows alone do not
@@ -53,7 +54,6 @@ export function projectScope(env, expression) {
 // Enrollment checked the callback against the policy of that moment. Dispatch checks today's:
 // a destination removed from CALLBACK_HOSTS, or ChatGPT removed from OAUTH_CLIENTS, gets nothing.
 // Waiting rows are held without an attempt and lapse with their subscription.
-const callbackHosts = env => String(env.CALLBACK_HOSTS ?? '').split(',').map(v => v.trim()).filter(Boolean);
 const chatgptEnabled = env => clientProfile(['https://chatgpt.com/connector_platform_oauth_redirect'], env) === 'chatgpt';
 // The subscription's own sign-in must still belong to an enabled ChatGPT client. A grant whose
 // client is unknown, missing, or no longer enabled gets nothing, whatever the Worker-wide setting.
@@ -61,13 +61,7 @@ async function chatgptGrant(env, sub, identity, clock) {
   const held = await env.DB.prepare('SELECT grant_id FROM subscriptions WHERE id = ? AND identity_id = ?').bind(sub, identity).first();
   return Boolean(held?.grant_id) && await clientProfileOfGrant(env, held.grant_id, clock()) === 'chatgpt';
 }
-export function callbackPermitted(env, value) {
-  try {
-    const url = new URL(value);
-    return typeof value === 'string' && value === url.href && value.length <= 2048 && url.protocol === 'https:' && !url.port &&
-      !url.username && !url.password && !url.hash && callbackHosts(env).includes(url.hostname) && chatgptEnabled(env);
-  } catch { return false; }
-}
+export const callbackPermitted = (env, value) => permittedCallback(value, env) !== null && chatgptEnabled(env);
 // Ineligible rows are left out before the per-run limit, so they cannot crowd out a wake that
 // may be sent. A profile holds a handful of subscriptions; grants past this bound are not sent to.
 const GRANTS_CHECKED = 16;
@@ -140,6 +134,9 @@ export function queue(env, event, source, subs, now, lease, watch = null) {
 export async function deliver(env, clock) {
   if (!identityEnabled(env)) return 0;
   const identity = identityId(env);
+  // Every write below touches only this profile's 'pending' or 'sending' rows, and only those can be sent. With none
+  // there is nothing to recover, cancel, expire or send, so an idle run stops after one indexed read.
+  if (!await env.DB.prepare("SELECT 1 FROM deliveries WHERE identity_id = ? AND state IN ('pending', 'sending') LIMIT 1").bind(identity).first()) return 0;
   const start = clock();
   await env.DB.prepare("UPDATE deliveries SET state = 'pending', claim = NULL, updated_at = ? WHERE identity_id = ? AND state = 'sending' AND updated_at <= ?").bind(start, identity, start - STUCK_MS).run();
   await env.DB.prepare("UPDATE deliveries SET state = 'cancelled', claim = NULL, updated_at = ? WHERE identity_id = ? AND state = 'pending' AND NOT " + STANDING).bind(clock(), identity).run();
